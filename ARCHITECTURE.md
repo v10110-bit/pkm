@@ -1,8 +1,9 @@
-# Vault architecture
+# PKM architecture
 
-One Rust process, one dedicated working tree, one metadata database. No
-background synchronization. The initial proposal was approved for local
-implementation. See the [roadmap](ROADMAP.md) for verification scope.
+One Rust process, one dedicated working tree, and in owner mode one
+metadata database. No background synchronization. The initial proposal
+was approved for local implementation. See the [roadmap](ROADMAP.md)
+for verification scope.
 
 ## Implementation notes
 
@@ -70,9 +71,9 @@ missing paths elsewhere. No implicit link rewriting. Empty directories are
 local only. GitHub owns pushed history, not pending work.
 
 **SQLite** owns a singleton owner, Argon2id password hash, TOTP enrollment and
-last accepted time step, hashed one-use recovery codes, hashed session tokens
-with creation/expiry/revocation metadata, and schema version. No document
-contents, authoritative tree, UI preferences or search index. Use short
+last accepted time step, hashed session tokens with creation/expiry/revocation
+metadata, and schema version. No document contents, authoritative tree,
+UI preferences or search index. Use short
 transactions; never hold one while hashing passwords or accessing the network.
 
 **Browser** owns live edits and device-local preferences. Version and namespace
@@ -87,13 +88,14 @@ dropping data. Test round trips with external files.
 ## HTTP boundary
 
 Same origin, `/api` JSON except bounded binary transfers. Paths travel as data,
-not arbitrary server URLs. All knowledge routes, including previews and search,
-require a full session. Never serve the checkout as a static directory.
+not arbitrary server URLs. In owner mode all knowledge routes, including
+previews and search, require a full session. Never serve the checkout as a
+static directory.
 
 | Boundary | Proposed operations |
 |---|---|
 | Health | Public minimal liveness; private diagnostics, no paths or secrets |
-| Setup/auth | POST begin/confirm setup, login/challenge, logout, recovery, credential changes; GET/list and revoke sessions |
+| Setup/auth | GET status; in owner mode, POST begin/confirm setup, login/challenge, logout, credential changes; list and revoke sessions |
 | Workspace | GET directory children, file bytes + strong revision, conditional refresh; POST typed create, upload, move, delete; PUT existing bytes with `If-Match` |
 | Discovery | GET bounded file matches, plain-text context and backlink candidates; resolve links relative to source inside root |
 | Git | GET local status and bounded diff; POST explicitly configured clone, commit selection, fetch, pull, push |
@@ -106,19 +108,27 @@ revalidated or no-store responses; do not cache it in a service worker.
 
 ## Authentication
 
+`PKM_AUTH_MODE=owner` is the default. Explicit `none` mode skips auth storage
+and exposes only the auth status endpoint, with no sign-in or account
+management. Same-origin mutation checks and workspace protections remain.
+Use `none` only where access is already restricted; anyone who can reach the
+app can read and modify the checkout.
+
+In owner mode:
+
 1. Require an operator-provided high-entropy bootstrap secret outside the
    checkout. Fail closed if absent on a fresh instance. No anonymous first
    visitor claim. Expiring setup challenge binds username, password hash and
    pending TOTP secret. Generate the enrollment QR locally.
-2. Verify an authenticator code, create the only owner and recovery hashes
-   atomically, disable setup and show recovery codes once. No registration.
+2. Verify an authenticator code, create the only owner atomically and disable
+   setup. No registration and no recovery codes.
    Protect the retrievable TOTP seed with a separately mounted encryption key
    and an established authenticated-encryption library. Back up the key separately.
 3. Rate-limit password and second-factor attempts by source and account;
    trust forwarding headers only from the configured proxy. Bound Argon2id
    concurrency and benchmark parameters. Password success grants only a
-   short-lived, single-use challenge. Consume a valid TOTP step or recovery
-   code transactionally; reject replay. Require re-enrollment after recovery.
+   short-lived, single-use challenge. Consume a valid TOTP step
+   transactionally and reject replay.
 4. Issue a fresh random opaque session cookie (`__Host-`, Secure, HttpOnly,
    SameSite=Lax, Path=/, persistent expiry). Check server-side expiry and
    revocation on every protected request. Require exact configured Origin

@@ -27,6 +27,12 @@ paths. It has no published host port; Caddy is the only public service. The
 proxy supplies HTTPS and forwards same-origin traffic. Set `PKM_HOST` to the
 exact public host so `PKM_ORIGIN` matches it.
 
+This public-facing stack uses the default `owner` mode. It requires a password
+and authenticator at sign-in and supports revoking sessions. There are no
+recovery codes. Keep your authenticator backed up; losing access to it locks
+you out of new sign-ins. Do not use `PKM_AUTH_MODE=none` on a public listener
+or proxy: it leaves both read and write operations unauthenticated.
+
 To clone **once**, run `sh deploy/clone.sh` as the dedicated checkout owner
 with exported `PKM_REPOSITORY=owner/repository`, `PKM_ROOT` (a nonexistent
 destination) and `PKM_GIT_SSH_DIR`. The script requires pinned GitHub host
@@ -87,6 +93,10 @@ status and SQLite integrity, and test login before exposure. Revoke restored
 sessions before making it available.
 
 ## Upgrade
+
+The recovery-code removal migrates the owner database on startup. It keeps
+the owner's password, authenticator and sessions, but old recovery codes
+no longer work. Confirm the authenticator is available before upgrading.
 
 1. Rehearse a complete backup and restore, and review the release.
 2. Stop the app and take a fresh backup as above.

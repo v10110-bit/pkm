@@ -269,7 +269,21 @@
   }
 }
 
+@media (max-height: 460px) {
+  @container (500px <= width <= 620px) {
+    .md-mode-split { flex-direction: row; }
+    .md-mode-split .md-preview { border-inline-start: 1px solid var(--border); border-top: 0; }
+  }
+}
+
 @container (max-width: 460px) {
   .md-toolbar { gap: 5px; padding: 5px 6px; }
   .md-format { order: 2; width: 100%; padding-inline-start: 0; border: 0; }
+  .md-control { min-height: 36px; }
+  .md-control.md-icon { width: 36px; }
+  .md-outline button,
+  .md-backlinks button { min-height: 36px; }
+  @media (pointer: coarse) {
+    .md-workspace .md-source .cm-scroller { font-size: 16px; }
+  }
 }

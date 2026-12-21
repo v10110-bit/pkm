@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { Account, AuthGate } from "./Auth";
 import { Explorer, FileIcon, QuickSearch } from "./Explorer";
-import { GitIndicator, GitPanel } from "./GitPanel";
+import { GitPanel } from "./GitPanel";
 import { changed, DocumentBuffer, editable, fileUrl, isDrawing, problem, readPref, remember } from "./documents";
 import "./shell.css";
 
@@ -116,7 +116,7 @@ function Errors({doc,reload}:{doc:DocumentBuffer;reload:()=>void}) {
   </div>;
 }
 
-function Workspace() {
+function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
   const [tabs,setTabs] = useState<string[]>(()=>dedicated ? [] : readPref("tabs",[]));
   const [path,setPath] = useState(()=>dedicated ? diagram : readPref("active",""));
   const [dark,setDark] = useState(()=>readPref("dark",matchMedia("(prefers-color-scheme: dark)").matches));
@@ -146,7 +146,7 @@ function Workspace() {
   },[]);
   useEffect(()=>{
     if (!dedicated) { remember("tabs",tabs); remember("active",path); }
-    document.title = path ? `${leaf(path)} · Vault` : "Vault";
+    document.title = path ? `${leaf(path)} · PKM` : "PKM";
     document.querySelector(".vault-tab[data-active=true]")?.scrollIntoView({block:"nearest",inline:"nearest"});
   },[tabs,path]);
   useEffect(()=>{
@@ -202,25 +202,23 @@ function Workspace() {
     const next = [...new Set(tabs.map(replace).filter(Boolean))];
     setTabs(next); setPath(replace(path) || next.at(-1) || "");
   }
-  function showGit() { setSidebar(true); setGit(true); }
   const Editor = drawing ? Drawing : Markdown;
   return <div className="vault-shell">
     {!minimal && sidebar && <>
       <button className="vault-scrim" aria-label="Close sidebar" onClick={()=>setSidebar(false)}/>
       <aside className="vault-side" style={{width}}>
-        <div className="vault-brand"><Layers size={19}/><strong>Vault</strong>
+        <div className="vault-brand"><Layers size={19}/><strong>PKM</strong>
           <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
-          <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>
+          {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
           <button title="Collapse sidebar" onClick={()=>setSidebar(false)}><PanelLeft/></button>
         </div>
         <button className="vault-search" onClick={()=>setSearch(true)}><Search/> Search <kbd>Ctrl K</kbd></button>
         <nav className="vault-switch">
           <button aria-pressed={!git} onClick={()=>setGit(false)}><Files/> Files</button>
-          <button aria-pressed={git} onClick={showGit}><GitBranch/> Git</button>
+          <button aria-pressed={git} onClick={()=>setGit(true)}><GitBranch/> Git</button>
         </nav>
         {git ? <GitPanel beforeAction={flushAll} onChange={refresh}/> :
           <Explorer active={path} onOpen={open} beforeAction={flushAll} onMove={move} refresh={epoch}/>}
-        <div className="vault-bottom"><GitIndicator onClick={showGit}/></div>
         <div className="vault-resize" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
           onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setWidth(Math.min(520,Math.max(230,e.clientX)));}}/>
       </aside>
@@ -260,8 +258,10 @@ function Workspace() {
       </EditorBoundary> : <Attachment key={`${path}:${epoch}`} path={path}/>}
     </main>
     {search && <QuickSearch onOpen={open} onClose={()=>setSearch(false)}/>}
-    {account && <Account onClose={()=>setAccount(false)}/>}
+    {ownerAccess && account && <Account onClose={()=>setAccount(false)}/>}
   </div>;
 }
 
-createRoot(document.getElementById("root")!).render(<AuthGate><Workspace/></AuthGate>);
+createRoot(document.getElementById("root")!).render(
+  <AuthGate>{mode => <Workspace ownerAccess={mode === "owner"}/>}</AuthGate>
+);

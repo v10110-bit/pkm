@@ -22,7 +22,7 @@ use tower_http::{
 pub struct App {
     pub root: PathBuf,
     pub lock: Arc<Mutex<()>>,
-    pub auth: auth::Auth,
+    pub auth: Option<auth::Auth>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,10 +88,14 @@ async fn security_headers(req: Request, next: Next) -> Response {
 }
 
 fn routes(app: App, origin: HeaderValue, assets: PathBuf) -> Router {
-    let api = workspace::routes()
-        .merge(git::routes())
-        .route_layer(middleware::from_fn_with_state(app.clone(), auth::guard))
-        .merge(auth::routes())
+    let api = workspace::routes().merge(git::routes());
+    let api = if app.auth.is_some() {
+        api.route_layer(middleware::from_fn_with_state(app.clone(), auth::guard))
+            .merge(auth::routes())
+    } else {
+        api.route("/auth/status", get(auth::status))
+    };
+    let api = api
         .layer(middleware::from_fn_with_state(origin, protect))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
@@ -111,9 +115,16 @@ fn path(name: &str) -> Result<PathBuf> {
 }
 
 fn configure() -> Result<(Router, fs::File)> {
+    let owner_auth = match env::var("PKM_AUTH_MODE") {
+        Err(env::VarError::NotPresent) => true,
+        Ok(mode) if mode == "owner" => true,
+        Ok(mode) if mode == "none" => {
+            tracing::warn!("Sign-in disabled; anyone who can reach PKM has workspace access");
+            false
+        }
+        _ => anyhow::bail!("PKM_AUTH_MODE must be owner or none"),
+    };
     let root = path("PKM_ROOT")?;
-    let data = path("PKM_DATA")?;
-    let key = path("PKM_AUTH_KEY_FILE")?;
     let assets = path("PKM_ASSETS")?;
     ensure!(
         assets.join("index.html").is_file(),
@@ -123,18 +134,22 @@ fn configure() -> Result<(Router, fs::File)> {
         root.join(".git").symlink_metadata()?.is_dir(),
         "Expected dedicated checkout"
     );
-    for (a, b) in [
-        (&root, &data),
-        (&root, &key),
-        (&assets, &data),
-        (&assets, &root),
-        (&assets, &key),
-    ] {
-        ensure!(
-            !a.starts_with(b) && !b.starts_with(a),
-            "Storage, assets and secrets must be separate"
-        );
-    }
+    separate(&assets, &root)?;
+    let auth_paths = if owner_auth {
+        let data = path("PKM_DATA")?;
+        let key = path("PKM_AUTH_KEY_FILE")?;
+        for (a, b) in [
+            (&root, &data),
+            (&root, &key),
+            (&assets, &data),
+            (&assets, &key),
+        ] {
+            separate(a, b)?;
+        }
+        Some(data)
+    } else {
+        None
+    };
     let origin = env::var("PKM_ORIGIN")?;
     let uri: axum::http::Uri = origin.parse()?;
     ensure!(
@@ -154,9 +169,17 @@ fn configure() -> Result<(Router, fs::File)> {
     let app = App {
         root,
         lock: Arc::default(),
-        auth: auth::Auth::new(&data)?,
+        auth: auth_paths.as_deref().map(auth::Auth::new).transpose()?,
     };
     Ok((routes(app, origin.parse()?, assets), lock))
+}
+
+fn separate(a: &std::path::Path, b: &std::path::Path) -> Result<()> {
+    ensure!(
+        !a.starts_with(b) && !b.starts_with(a),
+        "Storage, assets and secrets must be separate"
+    );
+    Ok(())
 }
 
 #[tokio::main(worker_threads = 2)]

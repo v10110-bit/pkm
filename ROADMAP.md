@@ -55,7 +55,7 @@ production build, clean startup and restart on the same metadata volume.
 
 ## 2 · Owner access
 
-Implement bootstrap, Argon2id, QR enrollment, TOTP, recovery, sessions and
+Implement bootstrap, Argon2id, QR enrollment, TOTP, revocable sessions and
 account controls. Exercise competing setup, invalid/expired challenges,
 replay, throttling, cross-origin rejection, revocation and restart persistence.
 No unauthenticated route may return repository data.

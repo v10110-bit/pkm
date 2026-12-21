@@ -15,8 +15,10 @@ import/export feature or dependency on its storage or credentials.
 
 ## Everyday behavior
 
-- Sign in with username, password and authenticator. Remember this browser until
-  expiry or revocation. Manage credentials, recovery codes and sessions.
+- Default to one owner signing in with username, password and a required
+  authenticator code. Remember this browser until expiry or revocation.
+  Manage credentials and sessions; no recovery codes. The operator can
+  explicitly disable sign-in for a local or independently protected instance.
 - Start where the browser left off. Restore tabs, active path, expanded folders,
   sidebar width, theme, view mode, scroll and diagram camera **on this device**.
 - Use a compact, keyboard-friendly workspace, not a dashboard. A collapsible
@@ -27,7 +29,9 @@ import/export feature or dependency on its storage or credentials.
   directories, never overwrite a collision. Hide recognized extensions in the
   tree only; distinguish same-stem files by icon and accessible type name.
 - Create, rename, move and delete files and folders; confirm destructive
-  actions. Upload supported attachments. Preview common raster images and PDFs.
+  actions. Drag files or folders between directories on desktop, or use the
+  item menu by right-click, keyboard or touch. Upload supported attachments.
+  Preview common raster images and PDFs.
 - Write GitHub-flavored Markdown with syntax highlighting, formatting shortcuts,
   tables, fenced code, tasks, headings, outline, relative links, wiki links,
   backlinks, images and embedded diagrams. Offer Write, Split (synchronized
@@ -39,9 +43,9 @@ import/export feature or dependency on its storage or credentials.
 - Save automatically to disk after 1–2 seconds idle, or immediately with
   Ctrl/Cmd+S. Distinguish unsaved, saving, saved, failed, externally changed
   and conflicted. Never replace a dirty buffer on refresh or stale save.
-- Review branch, changed/untracked/deleted files, diffs, conflicts and known
-  ahead/behind state. Select files, supply a message and commit. Fetch, pull
-  and push are separate deliberate actions. Report failures with next steps.
+- Review changed/untracked/deleted files, diffs, conflicts and known
+  ahead/behind state. Select files, supply a message and commit. Pull
+  and push are deliberate actions. Report failures with next steps.
 
 **Saved means on the VPS, not on GitHub.** External agents work through GitHub
 only. Remote edits appear locally after manual pull. No continuous sync.

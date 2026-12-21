@@ -51,7 +51,11 @@
 }
 
 .pkm-auth-card { width: min(100%, 28rem); }
-.pkm-auth-dialog { width: min(calc(100vw - 32px), 38rem); }
+.pkm-auth-dialog {
+  width: min(calc(100vw - 32px), 38rem);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+}
 .pkm-auth-dialog::backdrop { background: rgb(0 0 0 / 55%); }
 .pkm-auth-brand { font-size: 12px; font-weight: 650; color: var(--auth-muted); }
 .pkm-auth-gate h1 { font-size: 20px; margin: 4px 0 16px; }
@@ -100,14 +104,6 @@
   border-color: var(--auth-action);
 }
 
-.pkm-auth-gate .pkm-auth-link {
-  justify-self: start;
-  background: none;
-  border-color: transparent;
-  padding-left: 0;
-  text-decoration: underline;
-}
-
 .pkm-auth-dialog-header,
 .pkm-auth-actions {
   display: flex;
@@ -116,7 +112,7 @@
   gap: 8px;
 }
 
-.pkm-auth-dialog-header { justify-content: space-between; margin-bottom: 16px; }
+.pkm-auth-dialog-header { justify-content: space-between; flex-wrap: nowrap; margin-bottom: 16px; }
 .pkm-auth-enrollment img {
   display: block;
   width: min(100%, 13rem);
@@ -124,12 +120,8 @@
   image-rendering: pixelated;
   margin-bottom: 8px;
 }
-.pkm-auth-enrollment code,
-.pkm-auth-codes code { overflow-wrap: anywhere; }
-.pkm-auth-codes,
+.pkm-auth-enrollment code { overflow-wrap: anywhere; }
 .pkm-auth-sessions { list-style: none; margin: 0 0 16px; padding: 0; }
-.pkm-auth-codes { display: grid; gap: 4px; }
-.pkm-auth-codes li { background: var(--auth-bg); padding: 4px 8px; border-radius: 4px; }
 .pkm-auth-sessions li {
   display: flex;
   align-items: center;
@@ -143,3 +135,17 @@
 .pkm-auth-sessions span,
 .pkm-auth-sessions small { display: block; color: var(--auth-muted); }
 .pkm-auth-sessions span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+@media (max-width: 460px) {
+  .pkm-auth-card,
+  .pkm-auth-dialog { padding: 16px; }
+}
+
+@media (pointer: coarse) {
+  .pkm-auth-gate input,
+  .pkm-auth-dialog input { font-size: 16px; }
+  .pkm-auth-gate input,
+  .pkm-auth-dialog input,
+  .pkm-auth-gate button,
+  .pkm-auth-dialog button { min-height: 40px; }
+}

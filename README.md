@@ -1,4 +1,4 @@
-# Vault
+# PKM
 
 Single-owner Markdown, Mermaid and Excalidraw workspace. Rust serves a React
 editor and a private filesystem API. Autosave writes local files only. The
@@ -15,18 +15,31 @@ Requirements: Linux with `openat2`, Git, ripgrep, Node 24/npm, stable Rust
 ./preview.sh
 ```
 
-Visit **http://localhost:8080** (use `localhost`, not an IP). Copy the
-contents of `.local/setup-token` into the first-run form, choose a username
-and password, scan the QR code and store the recovery codes privately. A
-used authenticator code cannot be reused until the next 30-second step.
+Visit **http://localhost:8080** (use `localhost`, not an IP). In the
+default `owner` mode, copy the contents of `.local/setup-token` into the
+first-run form, choose a username and password, and enroll an authenticator.
+A used authenticator code cannot be reused. You can revoke other browsers
+under Account. There are no recovery codes.
+
+For a local preview with no sign-in, stop the owner preview and run
+`PKM_AUTH_MODE=none ./preview.sh`. Anyone who can reach an instance in
+`none` mode can access the checkout and perform workspace and Git operations.
+Do not expose it publicly. This mode does not need `PKM_DATA`,
+`PKM_AUTH_KEY_FILE`, or `PKM_SETUP_TOKEN`. The supplied public deployment
+configuration uses `owner` mode.
+
 The preview creates `.local/sample/` with sample files, no remote and no
-commits. Restart it with the same command. Keep `.local/` private.
+commits. Keep `.local/` private.
 
 Select **New**, choose a type, then type a path such as `IT/Network/HTTP`.
+On desktop, drag a file or folder onto a destination folder or the
+workspace root. Right-click an item for **Rename or move**. On a phone,
+tap the item's **More actions** button for the same menu.
 Use Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
-drawing to open its independent URL. Git → click a changed path to review
-it → include the reviewed files → enter a message → commit. Push, fetch
-and fast-forward pull are always separate manual actions. Resolve divergent
+drawing to open its independent URL. In Git, browse the folder tree of
+changed files, open their diffs, then include reviewed files individually
+and enter a commit message. Push and fast-forward pull are manual actions.
+Pull fetches before updating the branch. Resolve divergent
 history outside the running checkout. Do not edit the live checkout in
 another process.
 

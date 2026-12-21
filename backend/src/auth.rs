@@ -194,7 +194,6 @@ CREATE TABLE owner (
     last_step INTEGER NOT NULL,
     generation INTEGER NOT NULL
 );
-CREATE TABLE recovery_codes (digest BLOB PRIMARY KEY NOT NULL);
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY NOT NULL,
     digest BLOB UNIQUE NOT NULL,
@@ -202,18 +201,19 @@ CREATE TABLE sessions (
     expires INTEGER NOT NULL,
     revoked INTEGER,
     device TEXT NOT NULL
-);
+);";
+
+const CHALLENGES_SCHEMA: &str = "
 CREATE TABLE challenges (
     digest BLOB PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('setup', 'login', 'recover', 'rotate')),
+    kind TEXT NOT NULL CHECK (kind IN ('setup', 'login', 'rotate')),
     expires INTEGER NOT NULL,
     generation INTEGER NOT NULL,
     session_id TEXT,
     username TEXT,
     password TEXT,
     seed BLOB
-);
-PRAGMA user_version = 1;";
+);";
 
 impl Auth {
     pub fn new(data: &FsPath) -> anyhow::Result<Self> {
@@ -238,41 +238,51 @@ impl Auth {
     }
 
     fn open(data: &FsPath, key: &[u8; 32], setup_token: Option<&str>) -> anyhow::Result<Self> {
+        let cipher = XChaCha20Poly1305::new(key.into());
         let mut db = Connection::open(data.join("auth.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(2))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 => tx.execute_batch(SCHEMA)?,
-            1 => (),
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(CHALLENGES_SCHEMA)?;
+            }
+            1 => {
+                tx.execute_batch(
+                    "DROP TABLE recovery_codes;
+                     ALTER TABLE challenges RENAME TO legacy_challenges;",
+                )?;
+                tx.execute_batch(CHALLENGES_SCHEMA)?;
+                tx.execute_batch(
+                    "INSERT INTO challenges (digest, kind, expires, generation, session_id, username, password, seed)
+                     SELECT digest, kind, expires, generation, session_id, username, password, seed
+                     FROM legacy_challenges WHERE kind != 'recover';
+                     DROP TABLE legacy_challenges;",
+                )?;
+            }
+            2 => (),
             _ => anyhow::bail!("Unsupported auth database schema version"),
         }
+        if version < 2 {
+            tx.execute_batch("PRAGMA user_version = 2;")?;
+        }
+        if let Some(owner) = owner(&tx).map_err(|_| anyhow::anyhow!("Cannot read auth database"))? {
+            decrypt_seed(&cipher, &owner.seed).map_err(|_| {
+                anyhow::anyhow!("PKM_AUTH_KEY_FILE does not match the auth database")
+            })?;
+        }
         tx.commit()?;
-        let auth = Self(Arc::new(Inner {
+        Ok(Self(Arc::new(Inner {
             db: Mutex::new(db),
-            cipher: XChaCha20Poly1305::new(key.into()),
+            cipher,
             setup_digest: setup_token.map(digest),
             dummy_password: hash_password(&random_hex::<32>())
                 .map_err(|_| anyhow::anyhow!("Cannot initialize Argon2id"))?,
             passwords: Arc::new(Semaphore::new(1)),
             jobs: Arc::new(Semaphore::new(32)),
             rates: Mutex::default(),
-        }));
-        {
-            let db = auth
-                .0
-                .db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Cannot open auth database"))?;
-            if let Some(owner) =
-                owner(&db).map_err(|_| anyhow::anyhow!("Cannot read auth database"))?
-            {
-                auth.0.decrypt_seed(&owner.seed).map_err(|_| {
-                    anyhow::anyhow!("PKM_AUTH_KEY_FILE does not match the auth database")
-                })?;
-            }
-        }
-        Ok(auth)
+        })))
     }
 
     async fn run<T: Send + 'static>(
@@ -343,13 +353,6 @@ impl Inner {
         Ok(stored)
     }
 
-    fn decrypt_seed(&self, stored: &[u8]) -> Result<Vec<u8>> {
-        let (nonce, encrypted) = stored.split_at_checked(24).ok_or(Error::Internal)?;
-        self.cipher
-            .decrypt(XNonce::from_slice(nonce), encrypted)
-            .map_err(|_| Error::Internal)
-    }
-
     fn enrollment(&self, username: &str) -> Result<(Vec<u8>, Enrollment)> {
         let mut seed = vec![0; 20];
         OsRng.fill_bytes(&mut seed);
@@ -364,6 +367,13 @@ impl Inner {
             },
         ))
     }
+}
+
+fn decrypt_seed(cipher: &XChaCha20Poly1305, stored: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, encrypted) = stored.split_at_checked(24).ok_or(Error::Internal)?;
+    cipher
+        .decrypt(XNonce::from_slice(nonce), encrypted)
+        .map_err(|_| Error::Internal)
 }
 
 fn random_hex<const N: usize>() -> String {
@@ -518,38 +528,6 @@ impl Challenge {
     }
 }
 
-fn fresh_codes(db: &Connection) -> Result<Vec<String>> {
-    db.execute("DELETE FROM recovery_codes", [])?;
-    let mut codes = Vec::new();
-    for _ in 0..10 {
-        let plain = random_hex::<16>();
-        db.execute(
-            "INSERT INTO recovery_codes (digest) VALUES (?)",
-            [digest(&plain)],
-        )?;
-        codes.push(
-            plain
-                .as_bytes()
-                .chunks(8)
-                .map(|part| std::str::from_utf8(part).expect("ASCII hex"))
-                .collect::<Vec<_>>()
-                .join("-"),
-        );
-    }
-    Ok(codes)
-}
-
-fn recovery_digest(code: &str) -> Result<[u8; 32]> {
-    if code.len() > 64 {
-        return Err(Error::InvalidCode);
-    }
-    let normalized = code.trim().replace('-', "").to_ascii_lowercase();
-    if normalized.len() != 32 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Error::InvalidCode);
-    }
-    Ok(digest(&normalized))
-}
-
 #[derive(Serialize)]
 struct Session {
     id: String,
@@ -660,13 +638,10 @@ pub fn routes() -> Router<App> {
         .route("/auth/setup/confirm", post(setup_confirm))
         .route("/auth/login", post(login))
         .route("/auth/login/confirm", post(login_confirm))
-        .route("/auth/recover", post(recover))
-        .route("/auth/recover/confirm", post(recover_confirm))
         .route("/auth/logout", post(logout))
         .route("/auth/sessions", get(sessions))
         .route("/auth/sessions/{id}", delete(revoke))
         .route("/auth/password", post(change_password))
-        .route("/auth/recovery-codes", post(regenerate_codes))
         .route("/auth/authenticator", post(rotate_authenticator))
         .route("/auth/authenticator/confirm", post(rotate_confirm))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -674,9 +649,12 @@ pub fn routes() -> Router<App> {
 }
 
 pub async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+    let auth = match owner_auth(&app) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
     let token = token(req.headers());
-    let result = app
-        .auth
+    let result = auth
         .run(move |inner| inner.read(|db| require_session(db, token.as_deref(), now()?)))
         .await;
     match result {
@@ -685,22 +663,39 @@ pub async fn guard(State(app): State<App>, req: Request, next: Next) -> Response
     }
 }
 
-async fn status(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
+pub(crate) async fn status(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(auth) = app.auth else {
+        return no_store(
+            Json(json!({
+                "mode": "none",
+                "configured": false,
+                "setupAvailable": false,
+                "username": null
+            }))
+            .into_response(),
+        );
+    };
     let token = token(&headers);
-    app.auth
+    let result = auth
         .run(move |inner| {
             inner.read(|db| {
                 let owner = owner(db)?;
                 let current = session_id(db, token.as_deref(), now()?)?;
                 let username = current.and(owner.as_ref().map(|owner| owner.username.as_str()));
                 Ok(Json(json!({
+                    "mode": "owner",
                     "configured": owner.is_some(),
                     "setupAvailable": owner.is_none() && inner.setup_digest.is_some(),
                     "username": username
                 })))
             })
         })
-        .await
+        .await;
+    no_store(result.into_response())
+}
+
+fn owner_auth(app: &App) -> Result<&Auth> {
+    app.auth.as_ref().ok_or(Error::Internal)
 }
 
 #[derive(Deserialize)]
@@ -715,7 +710,7 @@ async fn setup(
     peer: ConnectInfo<SocketAddr>,
     Json(input): Json<Setup>,
 ) -> Result<impl IntoResponse> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             let _permit = inner.primary(source(peer))?;
             if !valid_username(&input.username) || !valid_new_password(&input.password) {
@@ -771,15 +766,6 @@ async fn setup_confirm(
     complete_enrollment(app, source(peer), headers, input, "setup").await
 }
 
-async fn recover_confirm(
-    State(app): State<App>,
-    peer: ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(input): Json<Confirm>,
-) -> Result<Response> {
-    complete_enrollment(app, source(peer), headers, input, "recover").await
-}
-
 async fn rotate_confirm(
     State(app): State<App>,
     peer: ConnectInfo<SocketAddr>,
@@ -796,8 +782,7 @@ async fn complete_enrollment(
     input: Confirm,
     kind: &'static str,
 ) -> Result<Response> {
-    let outcome = app
-        .auth
+    let (username, token) = owner_auth(&app)?
         .run(move |inner| {
             inner.secondary(source)?;
             let browser = device(&headers);
@@ -814,11 +799,7 @@ async fn complete_enrollment(
             })
         })
         .await?;
-    let (username, token, codes) = outcome;
-    Ok(cookie(
-        Json(json!({ "username": username, "recoveryCodes": codes })),
-        Some(&token),
-    ))
+    Ok(cookie(Json(json!({ "username": username })), Some(&token)))
 }
 
 fn finish_enrollment(
@@ -829,7 +810,7 @@ fn finish_enrollment(
     token: Option<&str>,
     browser: &str,
     timestamp: i64,
-) -> Result<(String, String, Vec<String>)> {
+) -> Result<(String, String)> {
     let challenge = Challenge::load(db, &input.challenge, kind, timestamp)?;
     let prior = owner(db)?;
     let username = if kind == "setup" {
@@ -842,15 +823,13 @@ fn finish_enrollment(
         if prior.generation != challenge.generation {
             return Err(Error::InvalidChallenge);
         }
-        if kind == "rotate"
-            && challenge.session_id.as_deref() != Some(&require_session(db, token, timestamp)?)
-        {
+        if challenge.session_id.as_deref() != Some(&require_session(db, token, timestamp)?) {
             return Err(Error::InvalidChallenge);
         }
         prior.username
     };
     let seed = challenge.seed.ok_or(Error::Internal)?;
-    let totp = authenticator(&username, inner.decrypt_seed(&seed)?)?;
+    let totp = authenticator(&username, decrypt_seed(&inner.cipher, &seed)?)?;
     let step = verify_totp(&totp, input.code.trim(), timestamp, -1)?;
     if kind == "setup" {
         db.execute(
@@ -869,10 +848,9 @@ fn finish_enrollment(
             params![seed, step],
         )?;
     }
-    let codes = fresh_codes(db)?;
     revoke_all(db, timestamp)?;
     let token = issue_session(db, browser, timestamp)?;
-    Ok((username, token, codes))
+    Ok((username, token))
 }
 
 #[derive(Deserialize)]
@@ -886,7 +864,7 @@ async fn login(
     peer: ConnectInfo<SocketAddr>,
     Json(input): Json<Login>,
 ) -> Result<impl IntoResponse> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             let _permit = inner.primary(source(peer))?;
             if input.username.len() > 64 || input.password.len() > 1024 {
@@ -928,8 +906,7 @@ async fn login_confirm(
     headers: HeaderMap,
     Json(input): Json<Confirm>,
 ) -> Result<Response> {
-    let (username, token) = app
-        .auth
+    let (username, token) = owner_auth(&app)?
         .run(move |inner| {
             inner.secondary(source(peer))?;
             inner.write(|db| finish_login(inner, db, &input, &device(&headers), now()?))
@@ -949,7 +926,7 @@ fn finish_login(
     let owner = owner(db)?
         .filter(|owner| owner.generation == challenge.generation)
         .ok_or(Error::InvalidChallenge)?;
-    let totp = authenticator(&owner.username, inner.decrypt_seed(&owner.seed)?)?;
+    let totp = authenticator(&owner.username, decrypt_seed(&inner.cipher, &owner.seed)?)?;
     let step = verify_totp(&totp, input.code.trim(), timestamp, owner.last_step)?;
     db.execute("UPDATE owner SET last_step = ? WHERE singleton = 1", [step])?;
     db.execute(
@@ -960,52 +937,8 @@ fn finish_login(
     Ok((owner.username, token))
 }
 
-async fn recover(
-    State(app): State<App>,
-    peer: ConnectInfo<SocketAddr>,
-    Json(input): Json<Confirm>,
-) -> Result<impl IntoResponse> {
-    app.auth
-        .run(move |inner| {
-            inner.secondary(source(peer))?;
-            let hash = recovery_digest(&input.code)?;
-            // Generate the QR before the transaction: no recovery code is consumed on encoding failure.
-            let prior = inner.read(|db| {
-                let challenge = Challenge::load(db, &input.challenge, "login", now()?)?;
-                owner(db)?
-                    .filter(|owner| owner.generation == challenge.generation)
-                    .ok_or(Error::InvalidChallenge)
-            })?;
-            let (seed, enrollment) = inner.enrollment(&prior.username)?;
-            inner.write(|db| {
-                let timestamp = now()?;
-                let challenge = Challenge::load(db, &input.challenge, "login", timestamp)?;
-                owner(db)?
-                    .filter(|owner| owner.generation == challenge.generation)
-                    .ok_or(Error::InvalidChallenge)?;
-                if db.execute("DELETE FROM recovery_codes WHERE digest = ?", [hash])? != 1 {
-                    return Err(Error::InvalidCode);
-                }
-                db.execute(
-                    "DELETE FROM challenges WHERE digest = ?",
-                    [digest(&input.challenge)],
-                )?;
-                let challenge = Challenge {
-                    generation: challenge.generation,
-                    session_id: None,
-                    username: None,
-                    password: None,
-                    seed: Some(seed),
-                }
-                .issue(db, "recover", timestamp)?;
-                Ok(enrollment_response(challenge, enrollment))
-            })
-        })
-        .await
-}
-
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             inner.write(|db| {
                 if let Some(token) = token(&headers) {
@@ -1023,7 +956,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
 }
 
 async fn sessions(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             inner.read(|db| {
                 let timestamp = now()?;
@@ -1055,7 +988,7 @@ async fn revoke(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             inner.write(|db| {
                 let timestamp = now()?;
@@ -1086,7 +1019,6 @@ struct Reauthenticate {
 #[derive(Clone, Copy)]
 enum AccountAction {
     Password,
-    RecoveryCodes,
     Authenticator,
 }
 
@@ -1097,22 +1029,6 @@ async fn change_password(
     Json(input): Json<Reauthenticate>,
 ) -> Result<Response> {
     account_change(app, source(peer), headers, input, AccountAction::Password).await
-}
-
-async fn regenerate_codes(
-    State(app): State<App>,
-    peer: ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(input): Json<Reauthenticate>,
-) -> Result<Response> {
-    account_change(
-        app,
-        source(peer),
-        headers,
-        input,
-        AccountAction::RecoveryCodes,
-    )
-    .await
 }
 
 async fn rotate_authenticator(
@@ -1138,7 +1054,7 @@ async fn account_change(
     input: Reauthenticate,
     action: AccountAction,
 ) -> Result<Response> {
-    app.auth
+    owner_auth(&app)?
         .run(move |inner| {
             let token = token(&headers);
             let prior = inner.read(|db| {
@@ -1171,7 +1087,7 @@ async fn account_change(
                 let owner = owner(db)?
                     .filter(|owner| owner.generation == prior.generation)
                     .ok_or(Error::Unauthenticated)?;
-                let totp = authenticator(&owner.username, inner.decrypt_seed(&owner.seed)?)?;
+                let totp = authenticator(&owner.username, decrypt_seed(&inner.cipher, &owner.seed)?)?;
                 let step = verify_totp(&totp, input.code.trim(), timestamp, owner.last_step)?;
                 db.execute("UPDATE owner SET last_step = ? WHERE singleton = 1", [step])?;
                 if let Some((seed, enrollment)) = enrollment {
@@ -1189,19 +1105,14 @@ async fn account_change(
                     .issue(db, "rotate", timestamp)?;
                     return Ok(enrollment_response(challenge, enrollment).into_response());
                 }
-                let codes = if matches!(action, AccountAction::RecoveryCodes) {
-                    Some(fresh_codes(db)?)
-                } else {
-                    None
-                };
                 db.execute(
-                "UPDATE owner SET password = ?, generation = generation + 1 WHERE singleton = 1",
-                [new_password.unwrap_or(owner.password)],
-            )?;
+                    "UPDATE owner SET password = ?, generation = generation + 1 WHERE singleton = 1",
+                    [new_password.ok_or(Error::Internal)?],
+                )?;
                 revoke_all(db, timestamp)?;
                 let token = issue_session(db, &device(&headers), timestamp)?;
                 Ok(cookie(
-                    Json(json!({ "username": owner.username, "recoveryCodes": codes })),
+                    Json(json!({ "username": owner.username })),
                     Some(&token),
                 ))
             })

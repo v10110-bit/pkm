@@ -1,14 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { GitBranch } from "lucide-react";
+import { ArrowDown, ArrowUp, Check } from "lucide-react";
 import { changed, problem } from "./documents";
+import { GitChangesTree, staged, type Change } from "./GitChangesTree";
 import "./git.css";
-
-type Change = {
-  path: string | null;
-  index: string;
-  worktree: string;
-  conflict: boolean;
-};
 
 type Status = {
   head: string | null;
@@ -28,7 +22,7 @@ type Review = {
   truncated: boolean;
 };
 
-type Action = "commit" | "fetch" | "pull" | "push";
+type Action = "commit" | "pull" | "push";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/git/${path}`, { cache: "no-store", ...init });
@@ -75,36 +69,6 @@ function useGitStatus() {
   }, [refresh]);
 
   return { status, error, refresh };
-}
-
-function staged(change: Change) {
-  return change.index !== "." && change.index !== "?";
-}
-
-function changeLabel(change: Change) {
-  if (change.conflict) return "Conflict";
-  if (change.index === "?") return "Untracked";
-  const code = change.worktree === "." ? change.index : change.worktree;
-  const kind = code === "D" ? "Deleted" : code === "A" ? "Added" : code === "T" ? "Type changed" : "Modified";
-  if (staged(change) && change.worktree !== ".") return `${kind} · staged + worktree`;
-  return staged(change) ? `${kind} · staged` : kind;
-}
-
-export function GitIndicator({ onClick }: { onClick: () => void }) {
-  const { status, error } = useGitStatus();
-  const branch = status ? status.branch ?? "Detached HEAD" : "Git";
-  const count = status?.changes.length;
-  return (
-    <button className="pkm-git-indicator" type="button" onClick={onClick} title={error || "Open Git review"}>
-      <GitBranch size={15} aria-hidden="true" />
-      <span>{branch}</span>
-      {error ? <small role="alert">Status failed</small> :
-        status?.changes.some(change=>change.conflict) ? <small>Conflict</small> :
-        count !== undefined && <small>{count ? `${count} changed` : "Clean"}</small>}
-      {status?.ahead != null && status.ahead > 0 && <small aria-label={`${status.ahead} ahead`}>↑{status.ahead}</small>}
-      {status?.behind != null && status.behind > 0 && <small aria-label={`${status.behind} behind`}>↓{status.behind}</small>}
-    </button>
-  );
 }
 
 export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promise<void>; onChange: () => void }) {
@@ -199,7 +163,7 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
       }) : undefined;
       await request<Status>(action, { method: "POST", headers, body });
       if (action === "commit") setCommitMessage("");
-      setNotice({ commit: "Commit created.", fetch: "Upstream fetched.", pull: "Pull complete.", push: "Push complete." }[action]);
+      setNotice({ commit: "Commit created.", pull: "Pull complete.", push: "Push complete." }[action]);
     } catch (error) {
       setError(message(error));
     } finally {
@@ -217,58 +181,52 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
 
   return (
     <section className="pkm-git-panel" aria-label="Git review">
-      <header className="pkm-git-heading">
-        <GitBranch size={17} aria-hidden="true" />
-        <strong>{status ? status.branch ?? "Detached HEAD" : "Git"}</strong>
-        <button type="button" disabled={!!busy} onClick={() => { clearReview(); void refresh(); }}>Refresh</button>
-      </header>
+      <div className="pkm-git-controls" role="group" aria-label="Git actions">
+        <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null || status.changes.length !== 0}
+          title={status?.changes.length ? "Pull requires a clean working tree and index" : "Fetch and fast-forward"}
+          onClick={() => void run("pull")}><ArrowDown size={16} aria-hidden="true" />Pull</button>
+        <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null}
+          title="Push local commits to origin" onClick={() => void run("push")}><ArrowUp size={16} aria-hidden="true" />Push</button>
+        <button type="submit" form="pkm-git-commit" className="pkm-git-commit-action" disabled={!!busy || !canCommit}>
+          <Check size={16} aria-hidden="true" />Commit
+        </button>
+      </div>
       {statusError && <p role="alert" className="pkm-git-error">{statusError}</p>}
       {status && <>
-        <p className="pkm-git-note">
-          {!status.upstream ? "No matching origin upstream configured." : status.ahead == null ?
-            `origin/${status.upstream.branch} · Fetch to compare` :
-            `Known upstream · ${status.ahead} ahead · ${status.behind} behind`}
-        </p>
-        {status.head === null && <p className="pkm-git-note">No commits yet. Review changes to create the first commit.</p>}
-        <div className="pkm-git-actions">
-          <button type="button" disabled={!!busy || !status.upstream || !!statusError} onClick={() => void run("fetch")}>Fetch</button>
-          <button type="button" disabled={!!busy || !status.upstream || !branchesReady || status.head === null || status.changes.length !== 0}
-            title={status.changes.length ? "Pull requires a clean working tree and index" : "Fetch and fast-forward"}
-            onClick={() => void run("pull")}>Pull</button>
-          <button type="button" disabled={!!busy || !status.upstream || !branchesReady || status.head === null}
-            title="Push local commits to origin" onClick={() => void run("push")}>Push</button>
-        </div>
+        {status.upstream && status.ahead != null && <p className="pkm-git-note">
+          Known upstream · {status.ahead} ahead · {status.behind} behind
+        </p>}
+        {!!status.changes.length && <form id="pkm-git-commit" className="pkm-git-commit" onSubmit={event => {
+          event.preventDefault();
+          if (canCommit) void run("commit");
+        }}>
+          <label htmlFor="pkm-commit-message">Commit message</label>
+          <textarea id="pkm-commit-message" rows={3} value={commitMessage} disabled={!!busy}
+            onChange={event => setCommitMessage(event.target.value)} />
+          {messageBytes > 4096 && <p className="pkm-git-error">Use a message of at most 4096 bytes.</p>}
+          {selections.length > 64 && <p className="pkm-git-error">Select at most 64 paths per commit.</p>}
+        </form>}
         {status.operation && <p className="pkm-git-error">{status.operation} in progress. Resolve it in a maintenance session.</p>}
         {hasConflicts && <p className="pkm-git-error">Resolve Git conflicts in a maintenance session before continuing.</p>}
         {!status.changes.length ? <p className="pkm-git-note">Working tree clean.</p> : <>
-          <p className="pkm-git-note">{stagedCount ?
-            "The index already has staged changes. To commit it, review and select every staged path. Resolve any further edits to staged paths in a maintenance session." :
-            "Open a diff before selecting its path. For a rename, select both the old and new paths."}</p>
-          <ul className="pkm-git-paths">
-            {status.changes.map((change, index) => {
-              const path = change.path;
-              if (path === null) {
-                return <li key={`unsupported-${index}`}><span>Unsupported Git path</span><small>{changeLabel(change)}</small></li>;
-              }
-              const reviewed = tokens.get(path)?.head === status.head;
-              return <li key={path}>
-                <input type="checkbox" aria-label={`Include ${path}`} checked={reviewed && selected.has(path) && canSelect(change)}
-                  disabled={!!busy || !reviewed || !canSelect(change)} onChange={event => {
-                    const checked = event.currentTarget.checked;
-                    setSelected(previous => {
-                      const next = new Set(previous);
-                      if (checked) next.add(path);
-                      else next.delete(path);
-                      return next;
-                    });
-                  }} />
-                <button type="button" title={`Review ${path}`} aria-pressed={preview?.path === path}
-                  disabled={!!busy} onClick={() => void showDiff(path)}>
-                  <span>{path}</span><small>{changeLabel(change)}</small>
-                </button>
-              </li>;
-            })}
-          </ul>
+          {stagedCount > 0 && <p className="pkm-git-note">
+            The index already has staged changes. To commit it, review and select every staged path. Resolve any further edits to staged paths in a maintenance session.
+          </p>}
+          <GitChangesTree changes={status.changes} busy={!!busy} onReview={showDiff}
+            getRowState={change => {
+              const eligible = tokens.get(change.path)?.head === status.head && canSelect(change);
+              return {
+                checked: eligible && selected.has(change.path),
+                selectionDisabled: !eligible,
+                active: preview?.path === change.path,
+              };
+            }}
+            onSelect={(path, checked) => setSelected(previous => {
+              const next = new Set(previous);
+              if (checked) next.add(path);
+              else next.delete(path);
+              return next;
+            })} />
         </>}
         {preview && <section className="pkm-git-diff" aria-label={`Diff for ${preview.path}`}>
           <div className="pkm-git-heading">
@@ -283,21 +241,8 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
               {!preview.review.staged && !preview.review.unstaged && <p className="pkm-git-note">No textual diff available.</p>}
             </>}
         </section>}
-        {!!status.changes.length && <form className="pkm-git-commit" onSubmit={event => {
-          event.preventDefault();
-          if (canCommit) void run("commit");
-        }}>
-          <label htmlFor="pkm-commit-message">Commit message</label>
-          <textarea id="pkm-commit-message" rows={3} value={commitMessage} disabled={!!busy}
-            onChange={event => setCommitMessage(event.target.value)} />
-          {messageBytes > 4096 && <p className="pkm-git-error">Use a message of at most 4096 bytes.</p>}
-          {selections.length > 64 && <p className="pkm-git-error">Select at most 64 paths per commit.</p>}
-          <button type="submit" disabled={!!busy || !canCommit}>
-            {stagedCount > 0 ? "Commit reviewed index" : `Commit selected (${selections.length})`}
-          </button>
-        </form>}
       </>}
-      {busy && <p role="status">{({ commit: "Committing…", fetch: "Fetching…", pull: "Pulling…", push: "Pushing…" })[busy]}</p>}
+      {busy && <p role="status">{({ commit: "Committing…", pull: "Pulling…", push: "Pushing…" })[busy]}</p>}
       {error && <p role="alert" className="pkm-git-error">{error}</p>}
       {notice && <p role="status">{notice}</p>}
     </section>

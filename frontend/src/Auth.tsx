@@ -2,15 +2,15 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import "./auth.css";
 
-type Status = { configured: boolean; setupAvailable: boolean; username: string | null };
-type SignedIn = { username: string; recoveryCodes?: string[] };
+type Mode = "none" | "owner";
+type Status = { mode: Mode; configured: boolean; setupAvailable: boolean; username: string | null };
+type SignedIn = { username: string };
 type Enrollment = { challenge: string; enrollment: { qr: string; secret: string } };
 type Session = { id: string; created: number; expires: number; device: string; current: boolean };
 type Flow =
   | { kind: "start" }
-  | { kind: "verify"; challenge: string; recovery: boolean }
-  | ({ kind: "setup" | "recover" } & Enrollment)
-  | { kind: "codes"; result: SignedIn };
+  | { kind: "verify"; challenge: string }
+  | ({ kind: "setup" } & Enrollment);
 
 class AuthError extends Error {
   constructor(readonly code: string, message: string) {
@@ -49,19 +49,19 @@ function fields(event: FormEvent<HTMLFormElement>) {
   return (key: string) => String(data.get(key) ?? "");
 }
 
-function CodeInput({ recovery = false }: { recovery?: boolean }) {
+function CodeInput() {
   return (
     <label>
-      {recovery ? "Recovery code" : "Authenticator code"}
+      Authenticator code
       <input
         name="code"
         required
-        inputMode={recovery ? "text" : "numeric"}
-        autoComplete={recovery ? "off" : "one-time-code"}
+        inputMode="numeric"
+        autoComplete="one-time-code"
         autoCapitalize="none"
         spellCheck={false}
-        maxLength={recovery ? 64 : 6}
-        pattern={recovery ? undefined : "[0-9]{6}"}
+        maxLength={6}
+        pattern="[0-9]{6}"
       />
     </label>
   );
@@ -80,19 +80,7 @@ function Enroll({ data }: { data: Enrollment }) {
   );
 }
 
-function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void }) {
-  return (
-    <>
-      <p>Save these codes somewhere safe. Each works once and they are displayed only here.</p>
-      <ul className="pkm-auth-codes">
-        {codes.map(code => <li key={code}><code>{code}</code></li>)}
-      </ul>
-      <button className="pkm-auth-primary" onClick={onDone}>I saved the codes</button>
-    </>
-  );
-}
-
-export function AuthGate({ children }: { children: ReactNode }) {
+export function AuthGate({ children }: { children: (mode: Mode) => ReactNode }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [flow, setFlow] = useState<Flow>({ kind: "start" });
   const [hasOpened, setHasOpened] = useState(false);
@@ -107,9 +95,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
       const next = await request<Status>("status");
       if (requestId.current !== id) return;
       if (signedIn.current && !next.username) setFlow({ kind: "start" });
-      signedIn.current = Boolean(next.username);
+      signedIn.current = next.mode === "owner" && Boolean(next.username);
       setStatus(next);
-      if (next.username) setHasOpened(true);
+      if (next.mode === "none" || signedIn.current) setHasOpened(true);
     } catch (failure) {
       if (requestId.current === id && !signedIn.current) setError(message(failure));
     }
@@ -137,7 +125,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   function pass(result: SignedIn) {
     ++requestId.current;
     signedIn.current = true;
-    setStatus({ configured: true, setupAvailable: false, username: result.username });
+    setStatus({ mode: "owner", configured: true, setupAvailable: false, username: result.username });
     setFlow({ kind: "start" });
     setHasOpened(true);
   }
@@ -145,18 +133,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
   function signOut() {
     ++requestId.current;
     signedIn.current = false;
-    setStatus({ configured: true, setupAvailable: false, username: null });
+    setStatus({ mode: "owner", configured: true, setupAvailable: false, username: null });
     setFlow({ kind: "start" });
     setError("");
-  }
-
-  function complete(result: SignedIn) {
-    if (result.recoveryCodes?.length) {
-      ++requestId.current;
-      setFlow({ kind: "codes", result });
-    } else {
-      pass(result);
-    }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -169,17 +148,14 @@ export function AuthGate({ children }: { children: ReactNode }) {
         const credentials = { username: read("username"), password: read("password") };
         if (status?.configured) {
           const result = await request<{ challenge: string }>("login", "POST", credentials);
-          setFlow({ kind: "verify", challenge: result.challenge, recovery: false });
+          setFlow({ kind: "verify", challenge: result.challenge });
         } else {
           const result = await request<Enrollment>("setup", "POST", { ...credentials, token: read("token") });
           setFlow({ kind: "setup", ...result });
         }
-      } else if (flow.kind === "verify" && flow.recovery) {
-        const result = await request<Enrollment>("recover", "POST", { challenge: flow.challenge, code: read("code") });
-        setFlow({ kind: "recover", ...result });
-      } else if (flow.kind !== "codes") {
-        const step = flow.kind === "verify" ? "login" : flow.kind;
-        complete(await request<SignedIn>(`${step}/confirm`, "POST", { challenge: flow.challenge, code: read("code") }));
+      } else {
+        const step = flow.kind === "verify" ? "login" : "setup";
+        pass(await request<SignedIn>(`${step}/confirm`, "POST", { challenge: flow.challenge, code: read("code") }));
       }
     } catch (failure) {
       setError(message(failure));
@@ -194,19 +170,16 @@ export function AuthGate({ children }: { children: ReactNode }) {
     setError("");
   }
 
-  const ready = Boolean(status?.username) && flow.kind !== "codes";
-  const isEnrollment = flow.kind === "setup" || flow.kind === "recover";
-  const recovery = flow.kind === "verify" && flow.recovery;
-  const title = flow.kind === "codes" ? "Recovery codes"
-    : isEnrollment ? "Enroll your authenticator"
-    : flow.kind === "verify" ? (recovery ? "Recover access" : "Verify your sign-in")
+  const ready = status?.mode === "none" || Boolean(status?.username);
+  const title = flow.kind === "setup" ? "Enroll your authenticator"
+    : flow.kind === "verify" ? "Verify your sign-in"
     : status?.configured ? "Sign in"
     : status && !status.setupAvailable ? "Setup unavailable"
     : status ? "Set up owner access" : "Personal knowledge workspace";
 
   return (
     <AuthContext.Provider value={signOut}>
-      {hasOpened && <div className="pkm-auth-workspace" hidden={!ready}>{children}</div>}
+      {hasOpened && status && <div className="pkm-auth-workspace" hidden={!ready}>{children(status.mode)}</div>}
       {!ready && (
         <main className="pkm-auth-gate">
           <div className="pkm-auth-card">
@@ -214,9 +187,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             <h1>{title}</h1>
             {hasOpened && <p>Sign in again to continue. Open edits are kept in this tab.</p>}
             {error && <p className="pkm-auth-error" role="alert">{error}</p>}
-            {flow.kind === "codes" && flow.result.recoveryCodes ? (
-              <RecoveryCodes codes={flow.result.recoveryCodes} onDone={() => pass(flow.result)} />
-            ) : !status ? (
+            {!status ? (
               error ? <button onClick={() => { setError(""); void check(); }}>Retry</button> : <p role="status">Checking access…</p>
             ) : !status.configured && !status.setupAvailable && flow.kind === "start" ? (
               <>
@@ -224,7 +195,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
                 <button onClick={() => { setError(""); void check(); }}>Check again</button>
               </>
             ) : (
-              <form key={`${flow.kind}:${recovery}`} onSubmit={submit}>
+              <form key={flow.kind} onSubmit={submit}>
                 <fieldset disabled={busy}>
                   {flow.kind === "start" ? (
                     <>
@@ -249,23 +220,14 @@ export function AuthGate({ children }: { children: ReactNode }) {
                     </>
                   ) : (
                     <>
-                      {isEnrollment && <Enroll data={flow} />}
-                      {recovery && <p>After entering a recovery code, you will enroll an authenticator again.</p>}
-                      <CodeInput recovery={recovery} />
+                      {flow.kind === "setup" && <Enroll data={flow} />}
+                      <CodeInput />
                     </>
                   )}
                   <div className="pkm-auth-actions">
                     <button className="pkm-auth-primary" type="submit">{busy ? "Working…" : "Continue"}</button>
                     {flow.kind !== "start" && <button type="button" onClick={restart}>Start over</button>}
                   </div>
-                  {flow.kind === "verify" && (
-                    <button className="pkm-auth-link" type="button" onClick={() => {
-                      setError("");
-                      setFlow({ ...flow, recovery: !flow.recovery });
-                    }}>
-                      {flow.recovery ? "Use authenticator instead" : "Use a recovery code"}
-                    </button>
-                  )}
                 </fieldset>
               </form>
             )}
@@ -278,7 +240,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
 const actions = {
   password: "Change password",
-  "recovery-codes": "Replace recovery codes",
   authenticator: "Replace authenticator",
 } as const;
 type Action = keyof typeof actions;
@@ -292,7 +253,6 @@ export function Account({ onClose }: { onClose: () => void }) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [enrollment, setEnrollment] = useState<Enrollment | null>(null);
-  const [codes, setCodes] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -347,7 +307,7 @@ export function Account({ onClose }: { onClose: () => void }) {
   }
 
   function close() {
-    if (!busy && !codes) onClose();
+    if (!busy) onClose();
   }
 
   function cancel() {
@@ -361,18 +321,16 @@ export function Account({ onClose }: { onClose: () => void }) {
     if (!action) return;
     void run(async () => {
       if (enrollment) {
-        const result = await request<SignedIn>("authenticator/confirm", "POST", { challenge: enrollment.challenge, code: read("code") });
-        setCodes(result.recoveryCodes ?? null);
+        await request("authenticator/confirm", "POST", { challenge: enrollment.challenge, code: read("code") });
       } else {
         const data = { password: read("password"), code: read("code"), newPassword: read("newPassword") || undefined };
         if (action === "authenticator") {
           setEnrollment(await request<Enrollment>(action, "POST", data));
           return;
         }
-        const result = await request<SignedIn>(action, "POST", data);
-        if (result.recoveryCodes) setCodes(result.recoveryCodes);
+        await request(action, "POST", data);
       }
-      setNotice(`${action === "password" ? "Password updated" : action === "authenticator" ? "Authenticator replaced" : "Recovery codes replaced"}. Other sessions were signed out.`);
+      setNotice(`${action === "password" ? "Password updated" : "Authenticator replaced"}. Other sessions were signed out.`);
       cancel();
       await loadSessions();
     });
@@ -386,12 +344,12 @@ export function Account({ onClose }: { onClose: () => void }) {
       onCancel={event => { event.preventDefault(); close(); }}
     >
       <header className="pkm-auth-dialog-header">
-        <h2>{codes ? "Recovery codes" : action ? actions[action] : "Account and security"}</h2>
-        <button type="button" onClick={close} disabled={busy || Boolean(codes)}>Close</button>
+        <h2>{action ? actions[action] : "Account and security"}</h2>
+        <button type="button" onClick={close} disabled={busy}>Close</button>
       </header>
       {error && <p className="pkm-auth-error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      {codes ? <RecoveryCodes codes={codes} onDone={() => setCodes(null)} /> : action ? (
+      {action ? (
         <form onSubmit={submit} key={enrollment ? "confirm" : action}>
           <fieldset disabled={busy}>
             {enrollment ? <Enroll data={enrollment} /> : (

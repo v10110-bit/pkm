@@ -24,7 +24,7 @@ button:disabled { cursor: default }
 .vault-side { position:relative; flex:none; background:var(--panel); border-right:1px solid var(--border); font-size:13px }
 .vault-resize { position:absolute; inset:0 -3px 0 auto; width:6px; cursor:col-resize; touch-action:none; z-index:2 }
 .vault-resize:hover { background:var(--accent); opacity:.4 }
-.vault-brand,.vault-switch,.vault-tabs,.vault-strip,.vault-tab,.vault-line,.vault-error,.vault-bottom {
+.vault-brand,.vault-switch,.vault-tabs,.vault-strip,.vault-tab,.vault-line,.vault-error {
   display:flex; align-items:center; gap:4px; flex:none;
 }
 :is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-error,.vault-empty) button, .vault-search {
@@ -43,7 +43,6 @@ button:disabled { cursor: default }
 .vault-switch { padding:7px 12px 9px; border-bottom:1px solid var(--border) }
 .vault-switch button { flex:1; font-weight:500 }
 .vault-switch button[aria-pressed=true] { background:var(--hover); color:var(--accent) }
-.vault-bottom { padding:6px 10px; border-top:1px solid var(--border) }
 .vault-tabs { height:44px; background:var(--panel); border-bottom:1px solid var(--border); padding-right:8px }
 .vault-strip { flex:1; overflow:auto; height:100%; min-width:0; scrollbar-width:none; gap:0 }
 .vault-tab { height:100%; gap:0; padding:0 6px; border-right:1px solid var(--border) }
@@ -73,6 +72,13 @@ button:disabled { cursor: default }
   .vault-side { position:fixed; inset:0 auto 0 0; max-width:92vw; z-index:50 }
   .vault-scrim { display:block; position:fixed; inset:0; border:0; background:#0b152a55; z-index:49 }
   .vault-resize { display:none }
+  .vault-brand,.vault-tabs { height:48px }
+  :is(.vault-brand,.vault-tabs,.vault-line) button { min-width:44px; min-height:44px; padding:4px }
+  .vault-search,.vault-switch button,.vault-empty button,.vault-error button { min-height:44px }
+  .vault-search kbd,.vault-empty kbd { display:none }
+  .vault-tabs { padding-right:0 }
+  .vault-tab { padding:0 2px }
   .vault-line { padding-left:8px; gap:3px }
+  .vault-line .vault-status { min-width:0 }
   .vault-tab span { max-width:110px }
 }

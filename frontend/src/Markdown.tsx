@@ -63,6 +63,7 @@ export function Markdown({ path, value, onChange, onOpen, dark }: Props) {
   const editor = useRef<EditorView | null>(null);
   const preview = useRef<HTMLDivElement>(null);
   const previewContent = useRef<HTMLDivElement>(null);
+  const side = useRef<HTMLElement>(null);
   const navigation = useRef<AbortController | null>(null);
   const positions = useRef({ ...initial });
   const incoming = useRef({ value, dark, onChange });
@@ -267,7 +268,7 @@ export function Markdown({ path, value, onChange, onOpen, dark }: Props) {
               : rendered && <MarkdownPreview path={path} rendered={rendered} dark={dark} content={previewContent} onNavigate={navigate} />}
           </div>}
         </div>
-        {panel && <aside className="md-side" aria-label={panel === 'outline' ? 'Outline' : 'Backlinks'}>
+        {panel && <aside ref={side} className="md-side" aria-label={panel === 'outline' ? 'Outline' : 'Backlinks'}>
           <div className="md-side-heading">
             <strong>{panel === 'outline' ? 'Outline' : 'Backlinks'}</strong>
             <button type="button" className="md-control md-icon" aria-label="Close document navigation" onClick={() => setPanel(undefined)}><X size={15} /></button>
@@ -275,7 +276,13 @@ export function Markdown({ path, value, onChange, onOpen, dark }: Props) {
           {panel === 'outline' ? (
             rendered?.headings.length ? <ul className="md-outline">
               {rendered.headings.map(heading => <li key={heading.id}>
-                <button type="button" data-level={heading.level} title={heading.label} onClick={() => setLocation({ line: heading.line })}>{heading.label}</button>
+                <button type="button" data-level={heading.level} title={heading.label} onClick={() => {
+                  if (side.current && getComputedStyle(side.current).position === 'absolute') {
+                    if (mode !== 'write') preview.current?.focus({ preventScroll: true });
+                    setPanel(undefined);
+                  }
+                  setLocation({ line: heading.line });
+                }}>{heading.label}</button>
               </li>)}
             </ul> : <p className="md-panel-empty">No headings in {basename(path)}.</p>
           ) : <Backlinks path={path} onOpen={(destination, line) => open(destination, { line })} />}

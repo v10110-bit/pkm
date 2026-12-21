@@ -3,7 +3,7 @@ import { TOTP } from "otpauth";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -14,14 +14,16 @@ let dir: string;
 let root: string;
 let server: ChildProcess;
 
-async function start(initial = false) {
+async function start({initial = false, noAuth = false} = {}) {
   server = spawn(resolve("../backend/target/release/pkm"), [], {
     stdio: ["ignore","ignore","inherit"],
     env: {
-      PATH:process.env.PATH, PKM_DATA:join(dir,"meta"), PKM_ROOT:root,
-      PKM_ASSETS:resolve("dist"), PKM_AUTH_KEY_FILE:join(dir,"key"),
+      PATH:process.env.PATH, PKM_ROOT:root, PKM_ASSETS:resolve("dist"),
       PKM_LISTEN:"127.0.0.1:18964", PKM_ORIGIN:origin,
-      PKM_SETUP_TOKEN:initial ? setup : "",
+      ...(noAuth ? {PKM_AUTH_MODE:"none"} : {
+        PKM_DATA:join(dir,"meta"), PKM_AUTH_KEY_FILE:join(dir,"key"),
+        PKM_SETUP_TOKEN:initial ? setup : "",
+      }),
     },
   });
   await expect.poll(async () => {
@@ -36,7 +38,7 @@ async function stop() {
     await exit;
   }
 }
-test.beforeAll(async () => {
+test.beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(),"vault-e2e-"));
   root = join(dir,"checkout");
   mkdirSync(join(dir,"meta"));
@@ -45,9 +47,8 @@ test.beforeAll(async () => {
   execFileSync("git",["-C",root,"config","user.name","Test"]);
   execFileSync("git",["-C",root,"config","user.email","test@localhost"]);
   writeFileSync(join(root,"Existing.md"),"# Existing\n");
-  await start(true);
 });
-test.afterAll(async () => {
+test.afterEach(async () => {
   await stop();
   if (dir) rmSync(dir,{recursive:true,force:true});
 });
@@ -62,10 +63,13 @@ async function create(page: Page, path: string, type: string) {
 
 test("owner, nested notes, conflict recovery, separate diagram and restart",async ({page,context})=>{
   test.setTimeout(90000);
+  await start({initial:true});
   const errors: string[] = [];
   page.on("pageerror", e=>errors.push(e.message));
   await page.goto(origin);
   expect((await page.request.get(origin+"/api/tree?path=")).status()).toBe(401);
+  const status = await page.request.get(`${origin}/api/auth/status`);
+  expect(await status.json()).toEqual({mode:"owner",configured:false,setupAvailable:true,username:null});
   await page.locator("[name=token]").fill(setup);
   await page.locator("[name=username]").fill("owner");
   await page.locator("[name=password]").fill(password);
@@ -75,9 +79,12 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   const enrollmentCode = token.generate();
   await page.locator("[name=code]").fill(enrollmentCode);
   await page.getByText("Continue",{exact:true}).click();
-  await page.getByText("I saved the codes").click();
   await expect(page.getByRole("treeitem",{name:/Existing/})).toBeVisible();
+  await expect(page.locator(".vault-brand strong")).toHaveText("PKM");
   const headers = {"X-PKM":"1", Origin:origin};
+  for (const route of ["recover", "recover/confirm", "recovery-codes"]) {
+    expect([404,405]).toContain((await page.request.post(`${origin}/api/auth/${route}`,{headers,data:{}})).status());
+  }
   const login = await page.request.post(origin+"/api/auth/login",{headers,data:{username:"owner",password}});
   const {challenge} = await login.json();
   const replay = await page.request.post(origin+"/api/auth/login/confirm",{headers,data:{challenge,code:enrollmentCode}});
@@ -129,11 +136,28 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   await page.getByText("Discard and reload").click();
   await expect(editor).toContainText("Changed elsewhere");
 
+  await expect(page.getByTitle("Open Git review")).toHaveCount(0);
   await page.locator(".vault-switch").getByText("Git").click();
-  await page.getByTitle("Review IT/Network/HTTP.md").click();
+  const gitReview = page.getByRole("region",{name:"Git review"});
+  const actions = gitReview.getByRole("group",{name:"Git actions"});
+  await expect(actions.getByRole("button",{name:"Pull"})).toBeDisabled();
+  await expect(actions.getByRole("button",{name:"Push"})).toBeDisabled();
+  await expect(gitReview.getByText("main",{exact:true})).toHaveCount(0);
+  await expect(gitReview.getByRole("button",{name:/^(Fetch|Refresh)$/})).toHaveCount(0);
+  const commit = actions.getByRole("button",{name:"Commit",exact:true});
+  await expect(commit).toBeDisabled();
+  const tree = page.getByRole("list",{name:"Changed files"});
+  const folder = tree.locator("summary").filter({hasText:"Network"});
+  const review = tree.getByTitle("Review IT/Network/HTTP.md");
+  await expect(review).toBeVisible();
+  await folder.click();
+  await expect(review).toBeHidden();
+  await folder.press("Enter");
+  await review.click();
   await page.getByLabel("Include IT/Network/HTTP.md").check();
+  await expect(page.getByLabel("Include Copy.md")).not.toBeChecked();
   await page.getByLabel("Commit message").fill("Test selective commit");
-  await page.getByRole("button",{name:"Commit selected (1)"}).click();
+  await commit.click();
   await expect(page.getByText("Commit created.")).toBeVisible();
   expect(execFileSync("git",["-C",root,"ls-tree","-r","--name-only","HEAD"],{encoding:"utf8"})).toBe("IT/Network/HTTP.md\n");
   await page.locator(".vault-switch").getByText("Files").click();
@@ -184,6 +208,8 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   await next.locator("[name=username]").fill("owner");
   await next.locator("[name=password]").fill(password);
   await next.getByText("Continue",{exact:true}).click();
+  await expect(next.locator("[name=code]")).toBeVisible();
+  expect((await next.request.get(url)).status()).toBe(401);
   await next.locator("[name=code]").fill(token.generate({timestamp:Date.now()+30000}));
   await next.getByText("Continue",{exact:true}).click();
   await expect(next.locator(".vault-line>span")).toBeVisible();
@@ -194,4 +220,134 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   await next.keyboard.press("Enter");
   await expect(next.locator(".vault-line>span")).toHaveText("Existing.md");
   expect(errors).toEqual([]);
+});
+
+test("no-auth mode opens the workspace without credentials and keeps origin checks", async ({page}) => {
+  await start({noAuth:true});
+  await page.goto(origin);
+  await expect(page.locator(".vault-brand strong")).toHaveText("PKM");
+  await expect(page.getByTitle("Account",{exact:true})).toHaveCount(0);
+  const status = await page.request.get(`${origin}/api/auth/status`);
+  expect(await status.json()).toEqual({mode:"none",configured:false,setupAvailable:false,username:null});
+  expect([404,405]).toContain((await page.request.post(`${origin}/api/auth/login`,{
+    headers:{"X-PKM":"1",Origin:origin},data:{username:"owner",password},
+  })).status());
+  const file = `${origin}/api/file?path=Existing.md`;
+  expect((await page.request.get(file)).status()).toBe(200);
+  expect((await page.request.put(file,{data:"no origin"})).status()).toBe(403);
+  await create(page,"Walkthrough","Markdown");
+  await expect(page).toHaveTitle("Walkthrough.md · PKM");
+  const handle = await page.locator(".vault-resize").evaluate(element => {
+    const {x,y,width,height} = element.getBoundingClientRect();
+    return {x:x+width/2,y:y+height/2};
+  });
+  await page.mouse.move(handle.x,handle.y);
+  await page.mouse.down();
+  await page.mouse.move(handle.x+160,handle.y);
+  await page.mouse.up();
+  const sidebar = await page.locator(".vault-side").evaluate(element => element.clientWidth);
+  expect(sidebar).toBeGreaterThan(400);
+  expect(await page.locator(".pkm-explorer").evaluate(element => element.clientWidth)).toBe(sidebar);
+});
+
+test("desktop explorer renames and drags files and folders without overwriting", async ({page}) => {
+  mkdirSync(join(root,"Archive"));
+  mkdirSync(join(root,"Project","Nested"),{recursive:true});
+  writeFileSync(join(root,"Archive","Existing.md"),"# Different note\n");
+  writeFileSync(join(root,"Project","Nested","Keep.md"),"# Keep\n");
+  await start({noAuth:true});
+  await page.goto(origin);
+
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  const row = (path: string) => tree.getByTitle(path,{exact:true});
+  await row("Existing.md").dragTo(row("Archive"));
+  await expect(page.getByRole("alert")).toBeVisible();
+  expect(readFileSync(join(root,"Archive","Existing.md"),"utf8")).toBe("# Different note\n");
+  expect(readFileSync(join(root,"Existing.md"),"utf8")).toBe("# Existing\n");
+  await row("Existing.md").click();
+  await row("Existing.md").click({button:"right"});
+  await page.getByRole("menuitem",{name:"Rename or move",exact:true}).click();
+  const rename = page.getByRole("dialog",{name:"Rename or move"});
+  await rename.locator("input").fill("Renamed.md");
+  await rename.getByRole("button",{name:"Move",exact:true}).click();
+  await expect(page.locator(".vault-line>span")).toHaveText("Renamed.md");
+  await row("Renamed.md").dragTo(row("Archive"));
+  await expect(page.locator(".vault-line>span")).toHaveText("Archive/Renamed.md");
+  expect(readFileSync(join(root,"Archive","Renamed.md"),"utf8")).toBe("# Existing\n");
+
+  await row("Project").click();
+  await row("Project").dragTo(row("Project/Nested"));
+  await expect(row("Project/Nested")).toBeVisible();
+  await row("Project").dragTo(row("Archive"));
+  await expect(row("Archive/Project")).toBeVisible();
+  expect(existsSync(join(root,"Project"))).toBe(false);
+  expect(readFileSync(join(root,"Archive","Project","Nested","Keep.md"),"utf8")).toBe("# Keep\n");
+  await row("Archive/Project").press("Shift+F10");
+  await page.getByRole("menuitem",{name:"Rename or move",exact:true}).click();
+  await rename.locator("input").fill("Archive/Renamed Project");
+  await rename.getByRole("button",{name:"Move",exact:true}).click();
+  await expect(row("Archive/Renamed Project")).toBeVisible();
+
+  const center = (element: Element) => {
+    const {x,y,width,height} = element.getBoundingClientRect();
+    return {x:x+width/2,y:y+height/2};
+  };
+  const source = await row("Archive/Renamed Project").evaluate(center);
+  await page.mouse.move(source.x,source.y);
+  await page.mouse.down();
+  await page.mouse.move(source.x+12,source.y,{steps:4});
+  const target = await page.getByText("Workspace root",{exact:true}).evaluate(center);
+  await page.mouse.move(target.x,target.y);
+  await page.mouse.move(target.x+1,target.y);
+  await page.mouse.up();
+  await expect(row("Renamed Project")).toBeVisible();
+  expect(readFileSync(join(root,"Renamed Project","Nested","Keep.md"),"utf8")).toBe("# Keep\n");
+});
+
+test("small touch viewport supports search, editing, item actions, Git and drawings", async ({browser}) => {
+  mkdirSync(join(root,"Inbox"));
+  await start({noAuth:true});
+  const phone = await browser.newContext({viewport:{width:320,height:680},hasTouch:true,isMobile:true});
+  try {
+    const page = await phone.newPage();
+    await page.goto(origin);
+    await page.getByTitle("Search (Ctrl or Cmd + K)",{exact:true}).tap();
+    await page.getByLabel("Search filenames").fill("Existing");
+    await page.getByRole("option",{name:/Existing/}).tap();
+    await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
+    await page.getByRole("button",{name:"Split",exact:true}).tap();
+    await expect(page.locator(".md-preview h1")).toHaveText("Existing");
+    await page.getByRole("button",{name:"Outline",exact:true}).tap();
+    const outline = page.getByRole("complementary",{name:"Outline"});
+    await outline.getByRole("button",{name:"Existing",exact:true}).tap();
+    await expect(outline).toBeHidden();
+    await page.locator(".cm-content").tap();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.insertText("\nEdited on a narrow screen.");
+    await page.getByTitle("Save (Ctrl or Cmd + S)",{exact:true}).tap();
+    await expect.poll(() => readFileSync(join(root,"Existing.md"),"utf8")).toContain("Edited on a narrow screen.");
+
+    await page.getByTitle("Open sidebar",{exact:true}).tap();
+    await page.getByRole("button",{name:/More actions.*Existing/i}).tap();
+    await page.getByRole("menuitem",{name:"Rename or move",exact:true}).tap();
+    const move = page.getByRole("dialog",{name:"Rename or move"});
+    await move.locator("input").fill("Inbox/Phone note.md");
+    await move.getByRole("button",{name:"Move",exact:true}).tap();
+    await expect(page.getByRole("tree").getByTitle("Inbox/Phone note.md",{exact:true})).toBeVisible();
+    expect(readFileSync(join(root,"Inbox","Phone note.md"),"utf8")).toContain("Edited on a narrow screen.");
+
+    await page.getByRole("button",{name:"Git",exact:true}).tap();
+    const actions = page.getByRole("group",{name:"Git actions"});
+    await expect(actions.getByRole("button",{name:"Commit",exact:true})).toBeVisible();
+    await page.getByRole("list",{name:"Changed files"}).getByTitle("Review Inbox/Phone note.md").tap();
+    await expect(page.getByRole("region",{name:"Diff for Inbox/Phone note.md"})).toBeVisible();
+    await page.getByRole("button",{name:"Files",exact:true}).tap();
+    await create(page,"Sketch","Excalidraw");
+    await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
+    await page.getByTitle("Fullscreen",{exact:true}).tap();
+    await page.getByTitle("Exit fullscreen",{exact:true}).tap();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  } finally {
+    await phone.close();
+  }
 });
