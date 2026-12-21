@@ -31,11 +31,20 @@ configuration uses `owner` mode.
 The preview creates `.local/sample/` with sample files, no remote and no
 commits. Keep `.local/` private.
 
-Select **New**, choose a type, then type a path such as `IT/Network/HTTP`.
-On desktop, drag a file or folder onto a destination folder or the
-workspace root. Right-click an item for **Rename or move**. On a phone,
-tap the item's **More actions** button for the same menu.
-Use Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
+Select **+** in the sidebar header. Choose a type and enter a path such as
+`IT/Network/HTTP`, or drop an existing file onto the area below the types.
+Click or tap that drop area to open the file picker. Choosing a type
+clears the picked file, and choosing a file clears the type.
+On desktop, you can also drop files from your OS directly onto a folder in
+**Files**, or onto empty tree space for the vault root. Supported documents
+open in their native editors, and existing files are never overwritten.
+On desktop, drag a file or folder onto a destination folder. Pause over a
+closed folder to open it, drag near a tree edge to scroll, or drop in blank
+tree space to move an item to the root.
+Right-click an item, or press and hold on touch, for **Rename** and
+**Delete**. To move via **Rename**, change the folder in the destination
+path.
+Use the sidebar search icon or Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
 drawing to open its independent URL. In Git, browse the folder tree of
 changed files, open their diffs, then include reviewed files individually
 and enter a commit message. Push and fast-forward pull are manual actions.

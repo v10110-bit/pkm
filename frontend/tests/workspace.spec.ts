@@ -200,8 +200,7 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   await next.setViewportSize({width:390,height:844});
   await next.goto(origin);
   await expect(next.locator(".vault-line>span")).toHaveText("IT/Network/TCP.excalidraw");
-  await next.getByTitle("Open sidebar").click();
-  await next.getByTitle("Account",{exact:true}).click();
+  await next.locator(".vault-tabs").getByTitle("Account",{exact:true}).click();
   await next.getByText("Sign out",{exact:true}).click();
   await expect(next.locator("[name=password]")).toBeVisible();
   expect((await next.request.get(url)).status()).toBe(401);
@@ -260,48 +259,102 @@ test("desktop explorer renames and drags files and folders without overwriting",
 
   const tree = page.getByRole("tree",{name:"Workspace files"});
   const row = (path: string) => tree.getByTitle(path,{exact:true});
-  await row("Existing.md").dragTo(row("Archive"));
+  const center = (element: Element) => {
+    const {x,y,width,height} = element.getBoundingClientRect();
+    return {x:x+width/2,y:y+height/2};
+  };
+  const existing = await row("Existing.md").evaluate(center);
+  const archive = await row("Archive").evaluate(center);
+  await page.mouse.move(existing.x,existing.y);
+  await page.mouse.down();
+  await page.mouse.move(archive.x,archive.y,{steps:10});
+  await expect(row("Archive/Existing.md")).toBeVisible();
+  await page.mouse.up();
   await expect(page.getByRole("alert")).toBeVisible();
   expect(readFileSync(join(root,"Archive","Existing.md"),"utf8")).toBe("# Different note\n");
   expect(readFileSync(join(root,"Existing.md"),"utf8")).toBe("# Existing\n");
   await row("Existing.md").click();
   await row("Existing.md").click({button:"right"});
-  await page.getByRole("menuitem",{name:"Rename or move",exact:true}).click();
-  const rename = page.getByRole("dialog",{name:"Rename or move"});
+  await page.getByRole("menuitem",{name:"Rename",exact:true}).click();
+  const rename = page.getByRole("dialog",{name:"Rename",exact:true});
   await rename.locator("input").fill("Renamed.md");
-  await rename.getByRole("button",{name:"Move",exact:true}).click();
+  await rename.getByRole("button",{name:"Rename",exact:true}).click();
   await expect(page.locator(".vault-line>span")).toHaveText("Renamed.md");
-  await row("Renamed.md").dragTo(row("Archive"));
+  await row("Renamed.md").dragTo(row("Archive"),{steps:10});
   await expect(page.locator(".vault-line>span")).toHaveText("Archive/Renamed.md");
   expect(readFileSync(join(root,"Archive","Renamed.md"),"utf8")).toBe("# Existing\n");
 
   await row("Project").click();
-  await row("Project").dragTo(row("Project/Nested"));
+  await row("Project").dragTo(row("Project/Nested"),{steps:10});
+  await expect(tree.locator("[data-dnd-dragging]")).toHaveCount(0);
   await expect(row("Project/Nested")).toBeVisible();
-  await row("Project").dragTo(row("Archive"));
+  await row("Project").dragTo(row("Archive"),{steps:10});
   await expect(row("Archive/Project")).toBeVisible();
   expect(existsSync(join(root,"Project"))).toBe(false);
   expect(readFileSync(join(root,"Archive","Project","Nested","Keep.md"),"utf8")).toBe("# Keep\n");
   await row("Archive/Project").press("Shift+F10");
-  await page.getByRole("menuitem",{name:"Rename or move",exact:true}).click();
+  await page.getByRole("menuitem",{name:"Rename",exact:true}).click();
   await rename.locator("input").fill("Archive/Renamed Project");
-  await rename.getByRole("button",{name:"Move",exact:true}).click();
+  await rename.getByRole("button",{name:"Rename",exact:true}).click();
   await expect(row("Archive/Renamed Project")).toBeVisible();
 
-  const center = (element: Element) => {
-    const {x,y,width,height} = element.getBoundingClientRect();
-    return {x:x+width/2,y:y+height/2};
-  };
   const source = await row("Archive/Renamed Project").evaluate(center);
   await page.mouse.move(source.x,source.y);
   await page.mouse.down();
   await page.mouse.move(source.x+12,source.y,{steps:4});
-  const target = await page.getByText("Workspace root",{exact:true}).evaluate(center);
+  await expect(page.getByText("Workspace root",{exact:true})).toHaveCount(0);
+  const target = await tree.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return {x:bounds.left+bounds.width/2,y:bounds.bottom-65};
+  });
   await page.mouse.move(target.x,target.y);
   await page.mouse.move(target.x+1,target.y);
   await page.mouse.up();
   await expect(row("Renamed Project")).toBeVisible();
   expect(readFileSync(join(root,"Renamed Project","Nested","Keep.md"),"utf8")).toBe("# Keep\n");
+  await row("Archive/Existing.md").click({button:"right"});
+  const deleteItem = page.getByRole("menuitem",{name:"Delete",exact:true});
+  await page.getByRole("menuitem",{name:"Rename",exact:true}).press("ArrowDown");
+  expect(await deleteItem.evaluate(element => element === document.activeElement)).toBe(true);
+  await deleteItem.press("Enter");
+  await page.getByRole("dialog",{name:"Delete item"}).getByRole("button",{name:"Delete",exact:true}).click();
+  await expect(row("Archive/Existing.md")).toHaveCount(0);
+  expect(existsSync(join(root,"Archive","Existing.md"))).toBe(false);
+});
+
+test("dragging at the explorer edge scrolls to an offscreen folder", async ({page}) => {
+  mkdirSync(join(root,"00 Source"));
+  writeFileSync(join(root,"00 Source","Keep.md"),"# Keep\n");
+  for (let i=1;i<=38;i++) mkdirSync(join(root,`${String(i).padStart(2,"0")} Folder`));
+  mkdirSync(join(root,"zz Destination"));
+  await start({noAuth:true});
+  await page.goto(origin);
+
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  const source = tree.getByTitle("00 Source",{exact:true});
+  const destination = tree.getByTitle("zz Destination",{exact:true});
+  await expect(source).toBeVisible();
+  const point = await source.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return {x:bounds.left+bounds.width/2,y:bounds.top+bounds.height/2};
+  });
+  const edge = await tree.evaluate(element => element.getBoundingClientRect().bottom-8);
+  expect(await destination.evaluate(element => element.getBoundingClientRect().top)).toBeGreaterThan(edge);
+  await page.mouse.move(point.x,point.y);
+  await page.mouse.down();
+  await page.mouse.move(point.x+14,point.y,{steps:5});
+  await page.mouse.move(point.x,edge,{steps:12});
+  await expect.poll(() => tree.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  await expect.poll(() => tree.evaluate(element => element.scrollHeight-element.clientHeight-element.scrollTop),{timeout:10000})
+    .toBeLessThanOrEqual(2);
+  const end = await destination.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return {x:bounds.left+bounds.width/2,y:bounds.top+bounds.height/2};
+  });
+  await page.mouse.move(end.x,end.y,{steps:3});
+  await page.mouse.up();
+  await expect(tree.getByTitle("zz Destination/00 Source",{exact:true})).toBeVisible();
+  expect(readFileSync(join(root,"zz Destination","00 Source","Keep.md"),"utf8")).toBe("# Keep\n");
 });
 
 test("small touch viewport supports search, editing, item actions, Git and drawings", async ({browser}) => {
@@ -311,10 +364,15 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
   try {
     const page = await phone.newPage();
     await page.goto(origin);
-    await page.getByTitle("Search (Ctrl or Cmd + K)",{exact:true}).tap();
+    const top = page.locator(".vault-tabs");
+    await expect(top.getByTitle("Toggle theme",{exact:true})).toBeVisible();
+    await expect(top.getByRole("button",{name:/Search/})).toHaveCount(0);
+    await page.getByTitle("Open sidebar",{exact:true}).tap();
+    await page.locator(".vault-brand").getByRole("button",{name:"Search",exact:true}).tap();
     await page.getByLabel("Search filenames").fill("Existing");
     await page.getByRole("option",{name:/Existing/}).tap();
     await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
+    await expect(page.getByTitle("Refresh from disk",{exact:true})).toHaveCount(0);
     await page.getByRole("button",{name:"Split",exact:true}).tap();
     await expect(page.locator(".md-preview h1")).toHaveText("Existing");
     await page.getByRole("button",{name:"Outline",exact:true}).tap();
@@ -328,15 +386,25 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
     await expect.poll(() => readFileSync(join(root,"Existing.md"),"utf8")).toContain("Edited on a narrow screen.");
 
     await page.getByTitle("Open sidebar",{exact:true}).tap();
-    await page.getByRole("button",{name:/More actions.*Existing/i}).tap();
-    await page.getByRole("menuitem",{name:"Rename or move",exact:true}).tap();
-    const move = page.getByRole("dialog",{name:"Rename or move"});
+    const item = page.getByRole("tree").getByTitle("Existing.md",{exact:true});
+    await item.evaluate(element => {
+      const {x,y,width,height} = element.getBoundingClientRect();
+      element.dispatchEvent(new PointerEvent("pointerdown",{
+        bubbles:true,pointerType:"touch",clientX:x+width/2,clientY:y+height/2,
+      }));
+    });
+    const renameItem = page.getByRole("menuitem",{name:"Rename",exact:true});
+    await expect(renameItem).toBeVisible();
+    await item.evaluate(element => element.dispatchEvent(new PointerEvent("pointerup",{bubbles:true,pointerType:"touch"})));
+    await renameItem.tap();
+    const move = page.getByRole("dialog",{name:"Rename",exact:true});
     await move.locator("input").fill("Inbox/Phone note.md");
-    await move.getByRole("button",{name:"Move",exact:true}).tap();
+    await move.getByRole("button",{name:"Rename",exact:true}).tap();
     await expect(page.getByRole("tree").getByTitle("Inbox/Phone note.md",{exact:true})).toBeVisible();
     expect(readFileSync(join(root,"Inbox","Phone note.md"),"utf8")).toContain("Edited on a narrow screen.");
 
     await page.getByRole("button",{name:"Git",exact:true}).tap();
+    await expect(page.locator(".vault-brand").getByRole("button",{name:"New",exact:true})).toBeVisible();
     const actions = page.getByRole("group",{name:"Git actions"});
     await expect(actions.getByRole("button",{name:"Commit",exact:true})).toBeVisible();
     await page.getByRole("list",{name:"Changed files"}).getByTitle("Review Inbox/Phone note.md").tap();
@@ -350,4 +418,64 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
   } finally {
     await phone.close();
   }
+});
+
+test("New switches between blank item types and files from the drop zone or picker", async ({page}) => {
+  await start({noAuth:true});
+  await page.goto(origin);
+  const newItem = page.locator(".vault-brand").getByRole("button",{name:"New",exact:true});
+  await newItem.click();
+  const dialog = page.getByRole("dialog",{name:"Create item",exact:true});
+  const drop = dialog.getByRole("button",{name:"Choose a file",exact:true});
+  const type = dialog.getByRole("radio",{name:"Markdown",exact:true});
+  const path = dialog.getByRole("textbox",{name:"Path",exact:true});
+  const dropped = {name:"Dropped.md",mimeType:"text/markdown",buffer:Buffer.from("# Dropped\n")};
+  await expect(dialog.getByRole("button",{name:"Create",exact:true})).toBeDisabled();
+  await type.check();
+  await drop.drop({files:dropped});
+  await expect(type).not.toBeChecked();
+  await expect(path).toHaveValue("Dropped.md");
+  await type.check();
+  await expect(drop).toHaveText("Drop a file or choose one");
+  await expect(path).toHaveValue("");
+  await drop.drop({files:dropped});
+  await dialog.getByRole("button",{name:"Add",exact:true}).click();
+  await expect(page.locator(".vault-line>span")).toHaveText("Dropped.md");
+  expect(readFileSync(join(root,"Dropped.md"),"utf8")).toBe("# Dropped\n");
+
+  await newItem.click();
+  await dialog.getByRole("radio",{name:"Folder",exact:true}).check();
+  const choose = page.waitForEvent("filechooser");
+  await drop.click();
+  await (await choose).setFiles({name:"Picked.md",mimeType:"text/markdown",buffer:Buffer.from("# Picked\n")});
+  await expect(dialog.getByRole("radio",{name:"Folder",exact:true})).not.toBeChecked();
+  await expect(path).toHaveValue("Picked.md");
+  await dialog.getByRole("button",{name:"Add",exact:true}).click();
+  await expect(page.locator(".vault-line>span")).toHaveText("Picked.md");
+  expect(readFileSync(join(root,"Picked.md"),"utf8")).toBe("# Picked\n");
+});
+
+test("dropping OS files onto a nested folder imports editable documents without overwriting", async ({page}) => {
+  const folder = join(root,"Projects","Inbox");
+  mkdirSync(folder,{recursive:true});
+  writeFileSync(join(folder,"Taken.md"),"# Keep existing\n");
+  const scene = JSON.stringify({type:"excalidraw",version:2,elements:[],appState:{},files:{}});
+  await start({noAuth:true});
+  await page.goto(origin);
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  await tree.getByTitle("Projects",{exact:true}).click();
+  await tree.getByTitle("Projects/Inbox",{exact:true}).drop({files:[
+    {name:"Taken.md",mimeType:"text/markdown",buffer:Buffer.from("# Do not overwrite\n")},
+    {name:"Note.md",mimeType:"text/markdown",buffer:Buffer.from("# Imported note\n")},
+    {name:"Sketch.excalidraw",mimeType:"application/json",buffer:Buffer.from(scene)},
+  ]});
+  await expect(page.getByRole("alert")).toContainText("Taken.md");
+  expect(readFileSync(join(folder,"Taken.md"),"utf8")).toBe("# Keep existing\n");
+  expect(readFileSync(join(folder,"Note.md"),"utf8")).toBe("# Imported note\n");
+  expect(readFileSync(join(folder,"Sketch.excalidraw"),"utf8")).toBe(scene);
+  expect(existsSync(join(root,"Note.md"))).toBe(false);
+  await tree.getByTitle("Projects/Inbox/Note.md",{exact:true}).click();
+  await expect(page.locator(".cm-content")).toContainText("Imported note");
+  await tree.getByTitle("Projects/Inbox/Sketch.excalidraw",{exact:true}).click();
+  await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
 });

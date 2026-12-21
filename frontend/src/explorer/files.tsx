@@ -35,9 +35,10 @@ function kind(path: string) {
   return knownTypes.find(({ suffix }) => name.length > suffix.length && name.endsWith(suffix))
 }
 
-export function isAttachment(path: string) {
-  const type = kind(path)
-  return type?.tone === 'image' || type?.tone === 'pdf'
+export const uploadExtensions = knownTypes.map(({ suffix }) => suffix).join(',')
+
+export function isUploadable(path: string) {
+  return kind(path) !== undefined
 }
 
 export function displayName(path: string) {

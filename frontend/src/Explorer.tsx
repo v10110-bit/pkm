@@ -1,8 +1,11 @@
-import { ChevronRight, Folder, FolderOpen, FolderPlus, Pencil, Plus, Trash2, Upload, X } from 'lucide-react'
-import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent } from 'react'
+import { pointerIntersection, type CollisionDetector } from '@dnd-kit/collision'
+import { Feedback, PointerActivationConstraints, PointerSensor } from '@dnd-kit/dom'
+import { DragDropProvider, useDraggable, useDroppable, type DragEndEvent } from '@dnd-kit/react'
+import { ChevronRight, Folder, FolderOpen, FolderPlus, Pencil, Plus, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { checked, endpoint, message, post } from './explorer/api'
 import { Dialog } from './explorer/Dialog'
-import { basename, createKinds, dirname, displayName, FileIcon, fileLabel, isAttachment, parents, typedPath } from './explorer/files'
+import { basename, createKinds, dirname, displayName, FileIcon, fileLabel, isUploadable, parents, typedPath, uploadExtensions } from './explorer/files'
 import './explorer.css'
 
 export { FileIcon } from './explorer/files'
@@ -14,27 +17,203 @@ type Props = {
   beforeAction: () => Promise<void>
   onMove: (path: string, to: string | null) => void
   refresh: number
+  header: (newButton: ReactNode) => ReactNode
+  navigation: ReactNode
+  alternatePanel?: ReactNode
 }
 type Entry = { path: string; dir: boolean }
 type Listing = { generation: string; entries: Entry[]; error?: string }
 type Row = Entry & { depth: number; position: number; size: number }
 type Action =
-  | { kind: 'create' | 'upload'; directory: string }
+  | { kind: 'create'; directory: string }
   | { kind: 'move' | 'delete'; entry: Entry }
 type ContextMenu = { entry: Entry; opener: HTMLButtonElement; x: number; y: number }
 
 const storageKey = 'pkm:explorer:expanded:v1'
 const sortName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
-const attachments = '.png,.jpg,.jpeg,.gif,.webp,.pdf'
+const rootDropId = -1
+const explorerSensors = [
+  PointerSensor.configure({
+    preventActivation: (event) => event.pointerType === 'touch',
+    activationConstraints: () => [new PointerActivationConstraints.Distance({ value: 6 })],
+  }),
+]
+const explorerFeedback = Feedback.configure({ dropAnimation: null })
+
+function dropZoneAt(x: number, y: number) {
+  return document.elementFromPoint(x, y)?.closest('[data-drop-directory]')
+}
+
+const treeCollision: CollisionDetector = (input) => {
+  const collision = pointerIntersection(input)
+  if (!collision) return null
+  const { x, y } = input.dragOperation.position.current
+  // A row's rectangle can extend past the scrolling tree or be covered by UI.
+  const zone = dropZoneAt(x, y)
+  const id = zone?.getAttribute('data-drop-entry') ?? (zone ? rootDropId : null)
+  return id === input.droppable.id ? collision : null
+}
 
 function moveEntry(path: string, to: string) {
   return post('move', { path, to })
+}
+
+async function uploadFile(path: string, file: File) {
+  await checked(await fetch(endpoint('upload', { path }), {
+    method: 'POST',
+    headers: { 'X-PKM': '1' },
+    body: file,
+  }))
+}
+
+function uploadDirectory(target: EventTarget | null) {
+  return target instanceof Element
+    ? target.closest('[data-drop-entry], .pkm-tree')?.getAttribute('data-upload-directory') ?? null
+    : null
 }
 
 function dropDestination(source: Entry, directory: string) {
   if (directory === dirname(source.path) || (source.dir &&
     (directory === source.path || directory.startsWith(`${source.path}/`)))) return null
   return directory ? `${directory}/${basename(source.path)}` : basename(source.path)
+}
+
+function ExplorerTree({ tree, source, externalTarget, children }: {
+  tree: RefObject<HTMLDivElement | null>
+  source: Entry | null
+  externalTarget: boolean
+  children: ReactNode
+}) {
+  const { isDropTarget } = useDroppable({ id: rootDropId, element: tree, collisionDetector: treeCollision })
+  return (
+    <div
+      ref={tree}
+      className="pkm-tree"
+      role="tree"
+      aria-label="Workspace files"
+      data-drop-directory=""
+      data-upload-directory=""
+      data-drop-target={externalTarget || (isDropTarget && source !== null && dropDestination(source, '') !== null)}
+    >
+      {children}
+    </div>
+  )
+}
+
+function ExplorerRow({ row, open, current, selected, tabStop, busy, source, externalTarget, buttons, children,
+  onExpand, onFocus, onActivate, onKeyDown, onMenu }: {
+  row: Row
+  open: boolean
+  current: boolean
+  selected: boolean
+  tabStop: boolean
+  busy: boolean
+  source: Entry | null
+  externalTarget: boolean
+  buttons: Map<string, HTMLButtonElement>
+  children: ReactNode
+  onExpand: (path: string) => void
+  onFocus: (path: string) => void
+  onActivate: (row: Row) => void
+  onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void
+  onMenu: (entry: Entry, opener: HTMLButtonElement, point?: { x: number; y: number }) => void
+}) {
+  const { dir, path } = row
+  const directory = dir ? path : dirname(path)
+  const { ref: dragRef, isDragSource } = useDraggable({ id: path, disabled: busy })
+  const { ref: dropRef, isDropTarget } = useDroppable({ id: path, collisionDetector: treeCollision })
+  const press = useRef<{ x: number; y: number; timer: number } | null>(null)
+  const held = useRef(false)
+  // Invalid rows still participate in hit testing so a self/descendant drop cannot fall through.
+  const highlighted = externalTarget || (isDropTarget && source !== null && dropDestination(source, directory) !== null)
+  const attachButton = useCallback((element: HTMLButtonElement | null) => {
+    dragRef(element)
+    if (element) buttons.set(path, element)
+    else buttons.delete(path)
+  }, [buttons, dragRef, path])
+
+  useEffect(() => {
+    if (!dir || open || !highlighted) return
+    const timer = window.setTimeout(() => onExpand(path), 600)
+    return () => window.clearTimeout(timer)
+  }, [dir, open, highlighted, onExpand, path])
+
+  function cancelPress() {
+    if (press.current) window.clearTimeout(press.current.timer)
+    press.current = null
+  }
+
+  useEffect(() => cancelPress, [])
+
+  const FolderIcon = open ? FolderOpen : Folder
+  return (
+    <div ref={dropRef} role="none" data-drop-entry={path} data-drop-directory={directory}
+      data-upload-directory={dir ? path : undefined}>
+      <div
+        className="pkm-tree-item"
+        role="none"
+        data-drop-target={highlighted}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          if (press.current) held.current = true
+          cancelPress()
+          if (busy) return
+          const opener = buttons.get(path)
+          if (opener) onMenu(row, opener, event.clientX || event.clientY
+            ? { x: event.clientX, y: event.clientY } : undefined)
+        }}
+      >
+        <button
+          type="button"
+          role="treeitem"
+          className="pkm-tree-row"
+          ref={attachButton}
+          aria-label={fileLabelFor(row)}
+          aria-expanded={dir ? open : undefined}
+          aria-current={current ? 'page' : undefined}
+          aria-selected={selected}
+          aria-level={row.depth}
+          aria-posinset={row.position}
+          aria-setsize={row.size}
+          tabIndex={tabStop ? 0 : -1}
+          title={path}
+          style={{ paddingInlineStart: `min(${6 + (row.depth - 1) * 14}px, 30%)` }}
+          onFocus={() => onFocus(path)}
+          onPointerDown={(event) => {
+            cancelPress()
+            held.current = false
+            if (event.pointerType !== 'touch' || busy || source) return
+            const { clientX: x, clientY: y, currentTarget: opener } = event
+            press.current = { x, y, timer: window.setTimeout(() => {
+              press.current = null
+              held.current = true
+              onMenu(row, opener, { x, y })
+            }, 550) }
+          }}
+          onPointerMove={(event) => {
+            if (press.current && Math.hypot(event.clientX - press.current.x, event.clientY - press.current.y) > 10) {
+              cancelPress()
+            }
+          }}
+          onPointerUp={cancelPress}
+          onPointerCancel={cancelPress}
+          onClick={(event) => {
+            if ((!held.current || event.detail === 0) && !source && !isDragSource) onActivate(row)
+          }}
+          onKeyDown={onKeyDown}
+        >
+          {dir
+            ? <ChevronRight className="pkm-tree-chevron" data-open={open} size={13} aria-hidden />
+            : <span className="pkm-tree-placeholder" />}
+          {dir
+            ? <FolderIcon size={16} strokeWidth={1.75} className="pkm-folder-icon" aria-hidden />
+            : <FileIcon path={path} />}
+          <span className="pkm-tree-name">{dir ? basename(path) : displayName(path)}</span>
+        </button>
+      </div>
+      {children}
+    </div>
+  )
 }
 
 function initialExpanded(): string[] {
@@ -87,21 +266,46 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
 }) {
   const id = useId()
   const busyRef = useRef(false)
+  const filePicker = useRef<HTMLInputElement>(null)
   const [prepareDelete] = useState(() => beforeAction)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState<string>()
   const [checking, setChecking] = useState(action.kind === 'delete' && !action.entry.dir)
+  const [fileOver, setFileOver] = useState(false)
   const [path, setPath] = useState(() => {
     if ('entry' in action) return action.entry.path
     return action.directory ? `${action.directory}/` : ''
   })
-  const [kind, setKind] = useState<number | 'folder'>(0)
-  const [file, setFile] = useState<File>()
-  const title = { create: 'Create item', upload: 'Upload attachment', move: 'Rename or move', delete: 'Delete item' }[action.kind]
-  const submitLabel = { create: 'Create', upload: 'Upload', move: 'Move', delete: 'Delete' }[action.kind]
-  const resolved = action.kind === 'create' && kind !== 'folder' && path && !path.endsWith('/')
-    ? typedPath(path, createKinds[kind]) : path
+  const [selection, setSelection] = useState<number | 'folder' | File>()
+  const file = selection instanceof File ? selection : undefined
+  const title = { create: 'Create item', move: 'Rename', delete: 'Delete item' }[action.kind]
+  const submitLabel = { create: file ? 'Add' : 'Create', move: 'Rename', delete: 'Delete' }[action.kind]
+  const resolved = action.kind === 'create' && typeof selection === 'number' && path && !path.endsWith('/')
+    ? typedPath(path, createKinds[selection]) : path
+
+  function chooseType(type: number | 'folder') {
+    if (action.kind !== 'create') return
+    if (file) setPath(action.directory ? `${action.directory}/` : '')
+    setSelection(type)
+    setError('')
+  }
+
+  function chooseFile(files: FileList | null) {
+    if (action.kind !== 'create' || busyRef.current || !files?.length) return
+    if (files.length !== 1) {
+      setError('Add one file at a time.')
+      return
+    }
+    const chosen = files[0]
+    if (!isUploadable(chosen.name)) {
+      setError('Choose Markdown, Mermaid, Excalidraw, PNG, JPEG, GIF, WebP, or PDF.')
+      return
+    }
+    setSelection(chosen)
+    setPath([action.directory, chosen.name].filter(Boolean).join('/'))
+    setError('')
+  }
 
   useEffect(() => {
     if (action.kind !== 'delete' || action.entry.dir) return
@@ -134,6 +338,7 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busyRef.current || checking) return
+    if (action.kind === 'create' && selection === undefined) return
     if (action.kind !== 'delete' && (!path.trim() || path.endsWith('/'))) {
       setError('Enter a complete destination path.')
       return
@@ -142,8 +347,8 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
       onClose()
       return
     }
-    if (action.kind === 'upload' && (!file || !isAttachment(path))) {
-      setError('Choose an attachment and use a supported file extension.')
+    if (file && !isUploadable(path)) {
+      setError('Use a supported file extension.')
       return
     }
     if (action.kind === 'delete' && !action.entry.dir && !revision) return
@@ -155,14 +360,11 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
       await beforeAction()
       switch (action.kind) {
         case 'create':
-          await post('create', { path: resolved, dir: kind === 'folder' })
-          break
-        case 'upload':
-          await checked(await fetch(endpoint('upload', { path }), {
-            method: 'POST',
-            headers: { 'X-PKM': '1' },
-            body: file,
-          }))
+          if (file) {
+            await uploadFile(path, file)
+          } else {
+            await post('create', { path: resolved, dir: selection === 'folder' })
+          }
           break
         case 'move':
           await moveEntry(action.entry.path, path)
@@ -178,7 +380,7 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
       busyRef.current = false
       setBusy(false)
     }
-    onDone(resolved, action.kind === 'upload' || (action.kind === 'create' && kind !== 'folder'))
+    onDone(resolved, action.kind === 'create' && selection !== 'folder')
   }
 
   function close() {
@@ -200,54 +402,66 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
             <div className="pkm-type-options">
               {createKinds.map(({ label, Icon, tone }, index) => (
                 <label key={label}>
-                  <input type="radio" name={`${id}-kind`} checked={kind === index} onChange={() => setKind(index)} />
+                  <input type="radio" name={`${id}-kind`} checked={selection === index} onChange={() => chooseType(index)} />
                   <Icon size={17} className={`pkm-file-icon--${tone}`} aria-hidden />
                   {label}
                 </label>
               ))}
               <label>
-                <input type="radio" name={`${id}-kind`} checked={kind === 'folder'} onChange={() => setKind('folder')} />
+                <input type="radio" name={`${id}-kind`} checked={selection === 'folder'} onChange={() => chooseType('folder')} />
                 <FolderPlus size={17} className="pkm-folder-icon" aria-hidden />
                 Folder
               </label>
             </div>
           </fieldset>
         )}
-        {action.kind === 'upload' && (
-          <label className="pkm-explorer-field">
-            Attachment
-            <input
-              data-initial-focus
-              type="file"
-              accept={attachments}
-              disabled={busy}
-              onChange={(event) => {
-                const selected = event.currentTarget.files?.[0]
-                setFile(selected)
-                if (selected) setPath([action.directory, selected.name].filter(Boolean).join('/'))
+        {action.kind === 'create' && (
+          <div className="pkm-file-picker">
+            <button type="button" className="pkm-file-drop" aria-label="Choose a file" aria-describedby={`${id}-drop-hint`}
+              data-file-over={fileOver}
+              onClick={() => { if (!busy) filePicker.current?.click() }}
+              aria-disabled={busy}
+              onDragOver={(event) => {
+                if (!event.dataTransfer.types.includes('Files')) return
+                event.preventDefault()
+                event.dataTransfer.dropEffect = busy ? 'none' : 'copy'
+                setFileOver(!busy)
               }}
-            />
-            <small>PNG, JPEG, GIF, WebP, AVIF or PDF</small>
-          </label>
+              onDragLeave={() => setFileOver(false)}
+              onDrop={(event) => {
+                event.preventDefault()
+                setFileOver(false)
+                chooseFile(event.dataTransfer.files)
+              }}>
+              <Plus size={24} aria-hidden />
+              <span id={`${id}-drop-hint`}>{file ? file.name : 'Drop a file or choose one'}</span>
+            </button>
+            <input ref={filePicker} type="file" accept={uploadExtensions} hidden
+              onChange={(event) => {
+                chooseFile(event.currentTarget.files)
+                event.currentTarget.value = ''
+              }} />
+          </div>
         )}
         {action.kind !== 'delete' ? (
           <label className="pkm-explorer-field">
-            {action.kind === 'create' ? 'Path' : 'Destination path'}
+            <span id={`${id}-path-label`}>{action.kind === 'create' ? 'Path' : 'Destination path'}</span>
             <input
-              data-initial-focus={action.kind !== 'upload' ? '' : undefined}
+              data-initial-focus={action.kind === 'move' ? '' : undefined}
               type="text"
               spellCheck={false}
               autoComplete="off"
-              disabled={busy}
+              disabled={busy || (action.kind === 'create' && selection === undefined)}
               value={path}
               onChange={(event) => setPath(event.currentTarget.value)}
               placeholder={action.kind === 'create' ? 'IT/Network/HTTP' : undefined}
+              aria-labelledby={`${id}-path-label`}
               aria-describedby={`${id}-path-help`}
             />
             <small id={`${id}-path-help`}>
               {action.kind === 'create'
                 ? (path !== resolved ? `Creates ${resolved}` : 'Use / for nested folders.')
-                : 'Relative to the workspace root.'}
+                 : action.kind === 'move' ? 'Change the folder path to move this item.' : 'Relative to the workspace root.'}
             </small>
           </label>
         ) : (
@@ -265,7 +479,8 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
           <button
             type="submit"
             className={action.kind === 'delete' ? 'pkm-danger-button' : 'pkm-primary-button'}
-            disabled={busy || checking || (action.kind === 'delete' && !action.entry.dir && !revision)}
+            disabled={busy || checking || (action.kind === 'create' && selection === undefined)
+              || (action.kind === 'delete' && !action.entry.dir && !revision)}
           >
             {busy ? 'Working…' : submitLabel}
           </button>
@@ -275,19 +490,19 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
   )
 }
 
-export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Props) {
+export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header, navigation, alternatePanel }: Props) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
-  const menuId = useId()
   const menuPanel = useRef<HTMLDivElement>(null)
-  const dragSource = useRef<Entry | null>(null)
+  const tree = useRef<HTMLDivElement>(null)
+  const transferPending = useRef(false)
   const [expanded, setExpanded] = useState(initialExpanded)
   const [cursor, setCursor] = useState<string | null>(null)
   const [action, setAction] = useState<Action | null>(null)
   const [menu, setMenu] = useState<ContextMenu | null>(null)
-  const [dragging, setDragging] = useState(false)
-  const [dropTarget, setDropTarget] = useState<string | null>(null)
-  const [moving, setMoving] = useState(false)
-  const [moveError, setMoveError] = useState('')
+  const [dragSource, setDragSource] = useState<Entry | null>(null)
+  const [transfer, setTransfer] = useState<'move' | 'upload' | null>(null)
+  const [transferError, setTransferError] = useState('')
+  const [externalTarget, setExternalTarget] = useState<string | null>(null)
   const [version, setVersion] = useState(0)
   const generation = `${refresh}:${version}`
   const listings = useListings(expanded, generation)
@@ -348,6 +563,11 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Prop
   const selected = rows.find((row) => row.path === cursor) ?? rows.find((row) => row.path === active)
   const tabStop = selected ?? rows[0]
   const directory = selected?.dir ? selected.path : dirname(selected?.path ?? '')
+  const actionsDisabled = transfer !== null || dragSource !== null
+
+  const expand = useCallback((path: string) => {
+    setExpanded((current) => current.includes(path) ? current : [...current, path])
+  }, [])
 
   function toggle(path: string) {
     setExpanded((current) => current.includes(path) ? current.filter((dir) => dir !== path) : [...current, path])
@@ -391,7 +611,7 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Prop
   }
 
   function openMenu(entry: Entry, opener: HTMLButtonElement, point?: { x: number; y: number }) {
-    if (moving) return
+    if (actionsDisabled) return
     const bounds = opener.getBoundingClientRect()
     setCursor(entry.path)
     setMenu({ entry, opener, x: point?.x ?? bounds.left, y: point?.y ?? bounds.bottom })
@@ -402,68 +622,71 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Prop
     setMenu(null)
   }
 
-  function startDrag(event: DragEvent<HTMLButtonElement>, source: Entry) {
-    if (moving || action) {
-      event.preventDefault()
-      return
+  async function importFiles(directory: string, files: File[]) {
+    if (transferPending.current || dragSource || action || !files.length) return
+    transferPending.current = true
+    setTransferError('')
+    setTransfer('upload')
+    let imported = 0
+    const failures: string[] = []
+    try {
+      await beforeAction()
+      for (const file of files) {
+        try {
+          if (!isUploadable(file.name) || /[/\\]/.test(file.name)) throw new Error('Unsupported file name or type.')
+          await uploadFile(directory ? `${directory}/${file.name}` : file.name, file)
+          imported++
+        } catch (error) {
+          failures.push(`${file.name}: ${message(error)}`)
+        }
+      }
+      if (imported) {
+        if (directory) expand(directory)
+        changed()
+      }
+      if (failures.length) {
+        setTransferError(`Could not add ${failures.length} ${failures.length === 1 ? 'file' : 'files'}. ${failures.slice(0, 3).join(' ')}`)
+      }
+    } catch (error) {
+      setTransferError(message(error))
+    } finally {
+      transferPending.current = false
+      setTransfer(null)
     }
-    // The transfer carries a placeholder for browsers that need one. Only the
-    // row set by this Explorer can supply the source path.
-    event.dataTransfer.setData('application/x-pkm-item', 'move')
-    event.dataTransfer.effectAllowed = 'move'
-    dragSource.current = source
-    setDragging(true)
-    setMenu(null)
   }
 
-  function endDrag() {
-    dragSource.current = null
-    setDragging(false)
-    setDropTarget(null)
-  }
-
-  function dropDirectory(event: DragEvent<HTMLElement>) {
-    return event.target instanceof Element
-      ? event.target.closest('[data-drop-directory]')?.getAttribute('data-drop-directory') ?? null
-      : null
-  }
-
-  function dragOver(event: DragEvent<HTMLElement>) {
-    if (action) return
-    const source = dragSource.current
-    const directory = dropDirectory(event)
-    const allowed = source && directory !== null && dropDestination(source, directory) !== null
-    event.dataTransfer.dropEffect = allowed ? 'move' : 'none'
-    event.preventDefault()
-    if (source) setDropTarget(allowed ? directory : null)
-  }
-
-  async function drop(event: DragEvent<HTMLElement>) {
-    if (action) return
-    event.preventDefault()
-    const source = dragSource.current
-    const directory = dropDirectory(event)
-    endDrag()
-    if (moving || !source || directory === null || !buttons.current.has(source.path)) return
+  async function drop({ operation, canceled, nativeEvent }: DragEndEvent) {
+    setDragSource(null)
+    if (canceled || transferPending.current || action) return
+    const source = rows.find(({ path }) => path === operation.source?.id)
+    // Re-hit-test at release: auto-scroll or a last pointer move can precede
+    // dnd-kit's next collision update.
+    const zone = nativeEvent instanceof PointerEvent
+      ? dropZoneAt(nativeEvent.clientX, nativeEvent.clientY)
+      : operation.target?.element
+    const directory = zone && tree.current?.contains(zone) ? zone.getAttribute('data-drop-directory') : null
+    if (!source || directory === null) return
     const destination = dropDestination(source, directory)
     if (destination === null) return
 
-    setMoveError('')
-    setMoving(true)
+    transferPending.current = true
+    setTransferError('')
+    setTransfer('move')
     try {
       await beforeAction()
       await moveEntry(source.path, destination)
       reconcileMove(source.path, destination)
       changed()
     } catch (error) {
-      setMoveError(message(error))
+      setTransferError(message(error))
     } finally {
-      setMoving(false)
+      transferPending.current = false
+      setTransfer(null)
     }
   }
 
   function navigate(event: KeyboardEvent<HTMLButtonElement>, row: Row, index: number) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
+    if (dragSource || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
     if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
       event.preventDefault()
       openMenu(row, event.currentTarget)
@@ -492,10 +715,10 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Prop
         target = rows.at(-1)
         break
       case 'F2':
-        if (!moving) setAction({ kind: 'move', entry: row })
+        if (!transfer) setAction({ kind: 'move', entry: row })
         break
       case 'Delete':
-        if (!moving) setAction({ kind: 'delete', entry: row })
+        if (!transfer) setAction({ kind: 'delete', entry: row })
         break
       default:
         return
@@ -519,146 +742,103 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh }: Prop
   }
 
   return (
-    <section
-      className="pkm-explorer"
-      aria-label="Workspace explorer"
-      onDragOver={dragOver}
-      onDragLeave={(event) => {
-        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null)
+    <section className="pkm-explorer" aria-label="Workspace explorer"
+      onDragOver={(event) => {
+        if (event.defaultPrevented || !event.dataTransfer.types.includes('Files')) return
+        event.preventDefault()
+        const target = actionsDisabled || action ? null : uploadDirectory(event.target)
+        event.dataTransfer.dropEffect = target === null ? 'none' : 'copy'
+        setExternalTarget(target)
       }}
-      onDragEnd={endDrag}
-      onDrop={(event) => void drop(event)}
-    >
-      <div className="pkm-explorer-toolbar" role="group" aria-label="File and folder actions">
-        <button type="button" className="pkm-toolbar-button" disabled={moving} onClick={() => setAction({ kind: 'create', directory })}>
-          <Plus size={16} aria-hidden /> New
-        </button>
-        <button type="button" className="pkm-toolbar-button" disabled={moving} onClick={() => setAction({ kind: 'upload', directory })}>
-          <Upload size={15} aria-hidden /> Upload
-        </button>
-        <span className="pkm-toolbar-spacer" />
-        <button
-          type="button"
-          className="pkm-icon-button"
-          title={selected ? `Rename or move ${basename(selected.path)} (F2)` : 'Rename or move'}
-          aria-label={selected ? `Rename or move ${fileLabelFor(selected)}` : 'Rename or move'}
-          disabled={!selected || moving}
-          onClick={() => selected && setAction({ kind: 'move', entry: selected })}
-        >
-          <Pencil size={15} aria-hidden />
-        </button>
-        <button
-          type="button"
-          className="pkm-icon-button"
-          title={selected ? `Delete ${basename(selected.path)}` : 'Delete'}
-          aria-label={selected ? `Delete ${fileLabelFor(selected)}` : 'Delete'}
-          disabled={!selected || moving}
-          onClick={() => selected && setAction({ kind: 'delete', entry: selected })}
-        >
-          <Trash2 size={15} aria-hidden />
-        </button>
-      </div>
-      {moving && <div className="pkm-explorer-move-status" role="status">Moving item…</div>}
-      {moveError && <div className="pkm-explorer-error pkm-explorer-move-status" role="alert">{moveError}</div>}
-      <div className="pkm-tree" role="tree" aria-label="Workspace files">
-        {listingStatus('', 0)}
-        {rows.map((row, index) => {
-          const isOpen = row.dir && open.has(row.path)
-          const FolderIcon = isOpen ? FolderOpen : Folder
-          return (
-            <div key={row.path} role="none">
-              <div
-                className="pkm-tree-item"
-                role="none"
-                data-drop-directory={row.dir ? row.path : undefined}
-                data-drop-target={row.path === dropTarget}
-                onContextMenu={(event) => {
-                  event.preventDefault()
-                  const opener = buttons.current.get(row.path)
-                  if (opener) openMenu(row, opener, event.clientX || event.clientY
-                    ? { x: event.clientX, y: event.clientY } : undefined)
-                }}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setExternalTarget(null)
+        }
+      }}
+      onDrop={(event) => {
+        if (event.defaultPrevented || !event.dataTransfer.types.includes('Files')) return
+        event.preventDefault()
+        setExternalTarget(null)
+        const target = uploadDirectory(event.target)
+        if (target !== null) void importFiles(target, Array.from(event.dataTransfer.files))
+      }}>
+      {header(<button type="button" aria-label="New" title="New file or folder" disabled={actionsDisabled}
+        onClick={() => setAction({ kind: 'create', directory })}><Plus size={17} aria-hidden /></button>)}
+      {transfer && <div className="pkm-explorer-move-status" role="status">{transfer === 'move' ? 'Moving item…' : 'Adding files…'}</div>}
+      {transferError && <div className="pkm-explorer-error pkm-explorer-move-status" role="alert">{transferError}</div>}
+      {navigation}
+      {alternatePanel ?? <DragDropProvider
+        sensors={explorerSensors}
+        plugins={(defaults) => [...defaults.filter((plugin) => plugin !== Feedback), explorerFeedback]}
+        onDragStart={({ operation }) => {
+          setDragSource(rows.find(({ path }) => path === operation.source?.id) ?? null)
+          setMenu(null)
+        }}
+        onDragEnd={(event) => void drop(event)}
+      >
+        <ExplorerTree tree={tree} source={dragSource} externalTarget={externalTarget === ''}>
+          {listingStatus('', 0)}
+          {rows.map((row, index) => {
+            const isOpen = row.dir && open.has(row.path)
+            return (
+              <ExplorerRow
+                key={row.path}
+                row={row}
+                open={isOpen}
+                current={row.path === active}
+                selected={row.path === selected?.path}
+                tabStop={row.path === tabStop?.path}
+                 busy={transfer !== null || action !== null}
+                 source={dragSource}
+                 externalTarget={row.dir && row.path === externalTarget}
+                buttons={buttons.current}
+                onExpand={expand}
+                onFocus={setCursor}
+                onActivate={activate}
+                onKeyDown={(event) => navigate(event, row, index)}
+                onMenu={openMenu}
               >
-                <button
-                  type="button"
-                  role="treeitem"
-                  className="pkm-tree-row"
-                  ref={(element) => {
-                    if (element) buttons.current.set(row.path, element)
-                    else buttons.current.delete(row.path)
-                  }}
-                  aria-label={fileLabelFor(row)}
-                  aria-expanded={row.dir ? isOpen : undefined}
-                  aria-current={row.path === active ? 'page' : undefined}
-                  aria-selected={row.path === selected?.path}
-                  aria-level={row.depth}
-                  aria-posinset={row.position}
-                  aria-setsize={row.size}
-                  tabIndex={row.path === tabStop?.path ? 0 : -1}
-                  title={row.path}
-                  style={{ paddingInlineStart: `min(${6 + (row.depth - 1) * 14}px, 30%)` }}
-                  draggable={!moving}
-                  onFocus={() => setCursor(row.path)}
-                  onClick={() => activate(row)}
-                  onKeyDown={(event) => navigate(event, row, index)}
-                  onDragStart={(event) => startDrag(event, row)}
-                >
-                  {row.dir
-                    ? <ChevronRight className="pkm-tree-chevron" data-open={isOpen} size={13} aria-hidden />
-                    : <span className="pkm-tree-placeholder" />}
-                  {row.dir
-                    ? <FolderIcon size={16} strokeWidth={1.75} className="pkm-folder-icon" aria-hidden />
-                    : <FileIcon path={row.path} />}
-                  <span className="pkm-tree-name">{row.dir ? basename(row.path) : displayName(row.path)}</span>
-                </button>
-                <button
-                  type="button"
-                  className="pkm-icon-button pkm-tree-more"
-                  aria-label={`More actions for ${fileLabelFor(row)}`}
-                  aria-haspopup="menu"
-                  aria-expanded={menu?.entry.path === row.path}
-                  aria-controls={menu?.entry.path === row.path ? menuId : undefined}
-                  tabIndex={-1}
-                  title="More actions"
-                  disabled={moving}
-                  onClick={(event) => openMenu(row, event.currentTarget)}
-                >
-                  <span aria-hidden>…</span>
-                </button>
-              </div>
-              {isOpen && listingStatus(row.path, row.depth + 1)}
-            </div>
-          )
-        })}
-      </div>
-      {dragging && (
-        <div className="pkm-tree-root-drop" data-drop-directory="" data-drop-target={dropTarget === ''}>
-          <Folder size={16} aria-hidden /> Workspace root
-        </div>
-      )}
+                {isOpen && listingStatus(row.path, row.depth + 1)}
+              </ExplorerRow>
+            )
+          })}
+        </ExplorerTree>
+      </DragDropProvider>}
       {menu && (
         <div
           ref={menuPanel}
-          id={menuId}
           className="pkm-tree-menu"
           role="menu"
           aria-label={`Actions for ${fileLabelFor(menu.entry)}`}
-          onBlur={() => setMenu(null)}
+           onBlur={(event) => {
+             if (!event.currentTarget.contains(event.relatedTarget)) setMenu(null)
+           }}
           onKeyDown={(event) => {
             if (event.key === 'Tab' || event.key === 'Escape') {
               if (event.key === 'Escape') event.preventDefault()
               closeMenu()
-            } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-              event.preventDefault()
+             } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+               event.preventDefault()
+               const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+               const index = items.findIndex((item) => item === document.activeElement)
+               const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+                 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+               items[next]?.focus()
             }
           }}
         >
-          <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+           <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
             closeMenu()
             setAction({ kind: 'move', entry: menu.entry })
           }}>
-            <Pencil size={15} aria-hidden /> Rename or move
-          </button>
+             <Pencil size={15} aria-hidden /> Rename
+           </button>
+           <button type="button" role="menuitem" tabIndex={-1} className="pkm-tree-menu-danger" onClick={() => {
+             closeMenu()
+             setAction({ kind: 'delete', entry: menu.entry })
+           }}>
+             <Trash2 size={15} aria-hidden /> Delete
+           </button>
         </div>
       )}
       {action && <ExplorerAction action={action} beforeAction={beforeAction} onDone={confirm} onClose={() => setAction(null)} />}

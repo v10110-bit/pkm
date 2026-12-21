@@ -29,8 +29,9 @@ import/export feature or dependency on its storage or credentials.
   directories, never overwrite a collision. Hide recognized extensions in the
   tree only; distinguish same-stem files by icon and accessible type name.
 - Create, rename, move and delete files and folders; confirm destructive
-  actions. Drag files or folders between directories on desktop, or use the
-  item menu by right-click, keyboard or touch. Upload supported attachments.
+  actions. Drag files or folders between directories on desktop, or open
+  their item menu by right-click, keyboard or touch-and-hold.
+  Add existing supported files by drop or file picker.
   Preview common raster images and PDFs.
 - Write GitHub-flavored Markdown with syntax highlighting, formatting shortcuts,
   tables, fenced code, tasks, headings, outline, relative links, wiki links,

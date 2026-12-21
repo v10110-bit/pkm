@@ -27,20 +27,20 @@ button:disabled { cursor: default }
 .vault-brand,.vault-switch,.vault-tabs,.vault-strip,.vault-tab,.vault-line,.vault-error {
   display:flex; align-items:center; gap:4px; flex:none;
 }
-:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-error,.vault-empty) button, .vault-search {
+:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-error,.vault-empty) button {
   display:inline-flex; align-items:center; justify-content:center; gap:7px; color:var(--muted);
   font-size:13px; border:0; background:none; border-radius:6px; padding:6px; white-space:nowrap;
 }
-:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-error,.vault-empty) button:hover,
-.vault-search:hover { background:var(--hover); color:var(--text) }
-:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-search,.vault-empty button) button svg,
-.vault-search svg, .vault-empty button svg { width:16px; height:16px; flex:none }
+:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-error,.vault-empty) button:hover {
+  background:var(--hover); color:var(--text)
+}
+:is(.vault-brand,.vault-switch,.vault-tabs,.vault-line,.vault-empty) button svg { width:16px; height:16px; flex:none }
 .vault-brand { height:44px; padding:0 10px 0 15px; gap:5px }
 .vault-brand>svg,.vault-empty>svg { color:var(--accent) }
 .vault-brand strong { flex:1; margin-left:3px; font-size:15px; letter-spacing:-.3px }
-.vault-search,.vault-empty button { margin:4px 12px; padding:7px 10px; background:var(--bg); border:1px solid var(--border); border-radius:7px }
-.vault-search kbd,.vault-empty kbd { margin-left:auto; font:11px system-ui; padding:1px 5px; background:var(--panel); border:1px solid var(--border); border-radius:4px }
-.vault-switch { padding:7px 12px 9px; border-bottom:1px solid var(--border) }
+.vault-empty button { margin:4px 12px; padding:7px 10px; background:var(--bg); border:1px solid var(--border); border-radius:7px }
+.vault-empty kbd { margin-left:auto; font:11px system-ui; padding:1px 5px; background:var(--panel); border:1px solid var(--border); border-radius:4px }
+.vault-switch { padding:7px 12px 9px; border-block:1px solid var(--border) }
 .vault-switch button { flex:1; font-weight:500 }
 .vault-switch button[aria-pressed=true] { background:var(--hover); color:var(--accent) }
 .vault-tabs { height:44px; background:var(--panel); border-bottom:1px solid var(--border); padding-right:8px }
@@ -74,8 +74,8 @@ button:disabled { cursor: default }
   .vault-resize { display:none }
   .vault-brand,.vault-tabs { height:48px }
   :is(.vault-brand,.vault-tabs,.vault-line) button { min-width:44px; min-height:44px; padding:4px }
-  .vault-search,.vault-switch button,.vault-empty button,.vault-error button { min-height:44px }
-  .vault-search kbd,.vault-empty kbd { display:none }
+  .vault-switch button,.vault-empty button,.vault-error button { min-height:44px }
+  .vault-empty kbd { display:none }
   .vault-tabs { padding-right:0 }
   .vault-tab { padding:0 2px }
   .vault-line { padding-left:8px; gap:3px }

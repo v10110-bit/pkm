@@ -2,7 +2,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useState, useSyncExt
 import { createRoot } from "react-dom/client";
 import {
   Check, CircleUserRound, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
-  Moon, PanelLeft, RefreshCw, Search, Sun, X,
+  Moon, PanelLeft, Search, Sun, X,
 } from "lucide-react";
 import { Account, AuthGate } from "./Auth";
 import { Explorer, FileIcon, QuickSearch } from "./Explorer";
@@ -207,18 +207,17 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     {!minimal && sidebar && <>
       <button className="vault-scrim" aria-label="Close sidebar" onClick={()=>setSidebar(false)}/>
       <aside className="vault-side" style={{width}}>
-        <div className="vault-brand"><Layers size={19}/><strong>PKM</strong>
-          <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
-          {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
-          <button title="Collapse sidebar" onClick={()=>setSidebar(false)}><PanelLeft/></button>
-        </div>
-        <button className="vault-search" onClick={()=>setSearch(true)}><Search/> Search <kbd>Ctrl K</kbd></button>
-        <nav className="vault-switch">
-          <button aria-pressed={!git} onClick={()=>setGit(false)}><Files/> Files</button>
-          <button aria-pressed={git} onClick={()=>setGit(true)}><GitBranch/> Git</button>
-        </nav>
-        {git ? <GitPanel beforeAction={flushAll} onChange={refresh}/> :
-          <Explorer active={path} onOpen={open} beforeAction={flushAll} onMove={move} refresh={epoch}/>}
+        <Explorer active={path} onOpen={open} beforeAction={flushAll} onMove={move} refresh={epoch}
+          alternatePanel={git ? <GitPanel beforeAction={flushAll} onChange={refresh}/> : undefined}
+          header={newButton => <div className="vault-brand"><Layers size={19}/><strong>PKM</strong>
+            {newButton}
+            <button type="button" aria-label="Search" title="Search (Ctrl or Cmd + K)" onClick={()=>setSearch(true)}><Search/></button>
+            <button title="Collapse sidebar" onClick={()=>setSidebar(false)}><PanelLeft/></button>
+          </div>}
+          navigation={<nav className="vault-switch">
+            <button aria-pressed={!git} onClick={()=>setGit(false)}><Files/> Files</button>
+            <button aria-pressed={git} onClick={()=>setGit(true)}><GitBranch/> Git</button>
+          </nav>}/>
         <div className="vault-resize" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
           onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setWidth(Math.min(520,Math.max(230,e.clientX)));}}/>
       </aside>
@@ -227,14 +226,14 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
       {!minimal && <div className="vault-tabs">
         {!sidebar && <button title="Open sidebar" onClick={()=>setSidebar(true)}><PanelLeft/></button>}
         <div className="vault-strip">{tabs.map(t=><Tab key={t} path={t} selected={t===path} open={()=>open(t)} close={()=>void close(t)}/>)}</div>
-        <button title="Search (Ctrl or Cmd + K)" onClick={()=>setSearch(true)}><Search/></button>
+         {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
+         <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
       </div>}
       {path && <div className="vault-line">
         <FileIcon path={path}/><span title={path}>{path}</span>
         {editable(path) && <button className="vault-status" onClick={doc.autosave} title="Save (Ctrl or Cmd + S)">
           {doc.status==="Saved" && <Check size={14}/>} {doc.status}
         </button>}
-        {!minimal && <button title="Refresh from disk" onClick={refresh}><RefreshCw/></button>}
         {drawing && !dedicated && <>
           <button title={full?"Exit fullscreen":"Fullscreen"} onClick={()=>setFull(!full)}>{full?<Minimize/>:<Maximize/>}</button>
           <button title="Open diagram in separate window" onClick={()=>{
