@@ -149,6 +149,16 @@ fn links_and_nested_repositories_are_excluded() {
 }
 
 #[test]
+fn file_read_rejects_more_than_256_mib() {
+    let root = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(root.path().join("Large.excalidraw")).unwrap();
+    file.set_len(256 * 1024 * 1024 + 1).unwrap();
+    let workspace = Workspace::open(root.path()).unwrap();
+    let entry = workspace.get("Large.excalidraw").unwrap();
+    assert_eq!(entry.bytes().unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[test]
 fn media_checks_type_and_dimensions_and_empty_scene_is_valid() {
     let png: [u8; 67] = [
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,

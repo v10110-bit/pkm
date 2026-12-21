@@ -258,9 +258,14 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
           }}><ExternalLink/></button>
         </>}
       </div>}
-      {drawingWindow && (sync.busy || sync.feedback) && <div className="vault-sync-feedback"
-        role={sync.feedback?.warning ? "alert" : "status"} data-warning={sync.feedback?.warning || undefined}>
-        {sync.busy ? (sync.busy === "pull" ? "Pulling changes…" : "Publishing drawing…") : sync.feedback?.text}
+      {drawingWindow && (sync.busy || sync.feedback) && <div className="vault-sync-toast"
+        data-warning={sync.feedback?.warning || undefined}>
+        <span role={sync.feedback?.warning ? "alert" : "status"}>
+          {sync.busy ? (sync.busy === "pull" ? "Pulling changes…" : "Publishing drawing…") : sync.feedback?.text}
+        </span>
+        {sync.feedback && <button type="button" aria-label="Dismiss notification" onClick={sync.dismiss}>
+          <X size={15} aria-hidden="true"/>
+        </button>}
       </div>}
       {notice && <div className="vault-error">{notice}<button onClick={()=>setNotice("")}>Dismiss</button></div>}
       {doc.error && <Errors key={path} doc={doc} reload={()=>setEpoch(n=>n+1)}/>}

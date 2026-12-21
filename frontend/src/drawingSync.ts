@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { changed, problem, type DocumentBuffer } from "./documents";
 
 type Action = "publish" | "pull";
@@ -9,6 +9,12 @@ export function useDrawingSync(doc: DocumentBuffer) {
   const [feedback, setFeedback] = useState<{ text: string; warning?: boolean }>();
   const [pushPending, setPushPending] = useState(false);
   const running = useRef(false);
+
+  useEffect(() => {
+    if (!feedback || feedback.warning) return;
+    const timer = window.setTimeout(() => setFeedback(undefined), 4000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
 
   async function run(action: Action) {
     if (running.current || !doc.revision) return;
@@ -51,5 +57,5 @@ export function useDrawingSync(doc: DocumentBuffer) {
     }
   }
 
-  return { busy, feedback, pushPending, run };
+  return { busy, feedback, pushPending, run, dismiss: () => setFeedback(undefined) };
 }

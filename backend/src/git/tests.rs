@@ -527,6 +527,19 @@ async fn diff_refuses_links_and_git_config_includes() {
 }
 
 #[tokio::test]
+async fn selection_rejects_files_above_the_github_limit_before_staging() {
+    let fixture = Fixture::new();
+    let file = stdfs::File::create(fixture.local.join("TooLarge.excalidraw")).unwrap();
+    file.set_len(100 * 1024 * 1024 + 1).unwrap();
+    let repo = fixture.repo().await;
+    assert!(matches!(
+        repo.diff("TooLarge.excalidraw", true).await,
+        Err(Error(StatusCode::PAYLOAD_TOO_LARGE, _))
+    ));
+    assert!(repo.staged().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn child_timeout_and_output_limits() {
     let mut child = tokio::process::Command::new("/usr/bin/sleep");
     child.arg("20");

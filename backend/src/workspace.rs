@@ -31,7 +31,7 @@ mod search;
 
 type Result<T> = std::result::Result<T, Error>;
 
-const MAX_FILE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_PATH: usize = 4095;
 const MAX_TREE_ENTRIES: usize = 4096;
@@ -49,12 +49,12 @@ pub fn routes() -> Router<App> {
             "/file",
             get(get_file)
                 .put(put_file)
-                .layer(DefaultBodyLimit::max(MAX_FILE)),
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
         .route("/create", post(create))
         .route(
             "/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_FILE)),
+            post(upload).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
         .route("/move", post(move_entry))
         .route("/delete", post(delete))
@@ -254,14 +254,14 @@ impl Entry {
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
-        if self.stat.st_size as u64 > MAX_FILE as u64 {
+        if self.stat.st_size as u64 > MAX_FILE_BYTES as u64 {
             return Err(too_large());
         }
         let mut bytes = Vec::new();
         self.file()?
-            .take(MAX_FILE as u64 + 1)
+            .take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_FILE {
+        if bytes.len() > MAX_FILE_BYTES {
             return Err(too_large());
         }
         Ok(bytes)

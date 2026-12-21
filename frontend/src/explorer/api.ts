@@ -5,7 +5,8 @@ export function endpoint(action: string, params: Record<string, string>) {
 export async function checked(response: Response) {
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: unknown } | null
-    throw new Error(typeof body?.error === 'string' ? body.error : `Request failed (${response.status}).`)
+    throw new Error(typeof body?.error === 'string' ? body.error
+      : response.status === 413 ? 'The file exceeds PKM’s size limit.' : `Request failed (${response.status}).`)
   }
   return response
 }

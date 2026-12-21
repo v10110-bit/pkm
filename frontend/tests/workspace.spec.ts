@@ -560,4 +560,23 @@ test("the dedicated drawing window saves before publish, retries push and reload
   await expect(page.locator("canvas.interactive")).toBeVisible();
   expect(pulled).toBe(1);
   expect(readFileSync(file,"utf8")).toBe(scene);
+  await expect(page.getByText("Drawing updated from the repository.",{exact:true})).toBeHidden({timeout:7000});
+});
+
+test("drawing upload and save accept files above the old 16 MiB limit", async ({page}) => {
+  await start({noAuth:true});
+  const drawing = Buffer.alloc(17 * 1024 * 1024, 0x20);
+  drawing.write(JSON.stringify({type:"excalidraw",version:2,elements:[],appState:{},files:{}}));
+  const headers = {"X-PKM":"1",Origin:origin};
+  const upload = await page.request.post(`${origin}/api/upload?path=Large.excalidraw`,{headers,data:drawing});
+  expect(upload.status()).toBe(204);
+  const url = `${origin}/api/file?path=Large.excalidraw`;
+  const opened = await page.request.get(url);
+  expect(opened.status()).toBe(200);
+  drawing[drawing.length-1] = 0x0a;
+  const saved = await page.request.put(url,{
+    headers:{...headers,"If-Match":opened.headers().etag},data:drawing,
+  });
+  expect(saved.ok()).toBe(true);
+  expect(readFileSync(join(root,"Large.excalidraw")).equals(drawing)).toBe(true);
 });

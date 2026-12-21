@@ -98,7 +98,7 @@ fn routes(app: App, origin: HeaderValue, assets: PathBuf) -> Router {
     let api = api
         .layer(middleware::from_fn_with_state(origin, protect))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(RequestBodyLimitLayer::new(workspace::MAX_FILE_BYTES))
         .with_state(app);
     Router::new()
         .route("/health", get(|| async { "ok" }))

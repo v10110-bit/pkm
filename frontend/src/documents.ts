@@ -17,7 +17,9 @@ export const changed = () => window.dispatchEvent(new Event("pkm:changed"));
 export async function problem(response: Response) {
   if (response.status === 401) window.dispatchEvent(new Event("pkm:unauthenticated"));
   const body = await response.json().catch(() => null);
-  return new Error(body?.error || `Request failed (${response.status})`);
+  return new Error(body?.error || (response.status === 413
+    ? "The file or request exceeds PKM’s size limit."
+    : `Request failed (${response.status})`));
 }
 
 // Each window has its own buffers. Acknowledgements advance only the submitted
@@ -132,9 +134,11 @@ export class DocumentBuffer {
     this.error = "";
     this.notify();
     try {
+      // Large drawings need more time to upload over a slow connection.
+      const uploadTimeout = 30_000 + 2500 * Math.ceil(this.value.length / (1024 * 1024));
       const response = await fetch(fileUrl(this.path), {
         method:"PUT", headers:{"If-Match":this.revision,"X-PKM":"1"},
-        body:this.value, signal: AbortSignal.timeout(30000),
+        body:this.value, signal: AbortSignal.timeout(uploadTimeout),
       });
       if (!response.ok) {
         if ([404,409,412].includes(response.status)) this.conflict = true;

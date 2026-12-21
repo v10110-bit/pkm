@@ -83,8 +83,10 @@ SQLite contains authentication metadata, never document contents.
 - Edits awaiting save live in memory. A failed save keeps the tab dirty.
   Keep the tab open, retry or save a copy; a browser crash can lose unsaved
   work. Closing prompts are not a durable backup.
-- Files are capped at 16 MiB. Upload previews support PNG, JPEG, GIF, WebP
-  and PDF. Browser PDF support varies. Empty folders are local only.
+- Files are capped at 256 MiB. Upload previews support PNG, JPEG, GIF, WebP
+  and PDF. Browser PDF support varies. PKM does not include files over
+  100 MiB in a commit, because GitHub rejects them without Git LFS.
+  Empty folders are local only.
 - Search is bounded (100 hits, 384 text files, 2 MiB per searched file,
   64 MiB total); backlinks are best-effort. Git previews and selections
   are bounded too. Remote status reflects the last fetch, not live GitHub.

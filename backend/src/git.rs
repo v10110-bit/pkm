@@ -26,7 +26,8 @@ use command::{DIFF_LIMIT, OUTPUT_LIMIT, Output};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(55);
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+// GitHub rejects individual files above 100 MiB without LFS.
+const MAX_FILE: u64 = 100 * 1024 * 1024;
 const MAX_SELECTION: usize = 64;
 
 pub fn routes() -> Router<App> {
@@ -594,7 +595,7 @@ impl Repo {
             if metadata.len() > MAX_FILE {
                 return Err(Error(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "File is too large for Git review in the browser.".into(),
+                    "PKM can save this file, but GitHub does not accept files over 100 MiB in regular Git.".into(),
                 ));
             }
             digest.update(metadata.mode().to_le_bytes());
