@@ -580,3 +580,66 @@ test("drawing upload and save accept files above the old 16 MiB limit", async ({
   expect(saved.ok()).toBe(true);
   expect(readFileSync(join(root,"Large.excalidraw")).equals(drawing)).toBe(true);
 });
+
+test("drawing images are shared on disk and embedded in the standalone download", async ({page}) => {
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
+  const dataURL = `data:image/png;base64,${png.toString("base64")}`;
+  const scene = (fileId: string) => ({
+    type:"excalidraw",version:2,source:"https://excalidraw.com",appState:{},
+    elements:[{
+      type:"image",id:"image",fileId,status:"saved",scale:[1,1],crop:null,
+      x:40,y:40,width:64,height:64,angle:0,opacity:100,seed:1,index:"a0",
+      version:1,versionNonce:1,isDeleted:false,updated:1,locked:false,
+      strokeColor:"transparent",backgroundColor:"transparent",strokeWidth:1,
+      fillStyle:"solid",strokeStyle:"solid",roughness:0,
+      groupIds:[],frameId:null,roundness:null,boundElements:null,link:null,
+    }],
+    files:{[fileId]:{id:fileId,mimeType:"image/png",created:1,dataURL}},
+  });
+  await start({noAuth:true});
+  const headers = {"X-PKM":"1",Origin:origin};
+  for (const [path,id] of [["First.excalidraw","asset-one"],["Second.excalidraw","asset-two"]]) {
+    const upload = await page.request.post(`${origin}/api/upload?path=${path}`,{
+      headers,data:JSON.stringify(scene(id)),
+    });
+    expect(upload.status()).toBe(204);
+  }
+  const scenePath = join(root,"First.excalidraw");
+  const stored = JSON.parse(readFileSync(scenePath,"utf8"));
+  const asset = stored.files["asset-one"].pkmAsset;
+  expect(asset).toMatch(/^[a-f0-9]{64}$/);
+  expect(stored.files["asset-one"].dataURL).toBeUndefined();
+  expect(JSON.parse(readFileSync(join(root,"Second.excalidraw"),"utf8")).files["asset-two"].pkmAsset).toBe(asset);
+  expect(readFileSync(join(root,".pkm-assets",asset)).equals(png)).toBe(true);
+  const reserved = await page.request.post(`${origin}/api/upload?path=.pkm-assets/other.md`,{
+    headers,data:"Do not write directly into managed assets.",
+  });
+  expect(reserved.ok()).toBe(false);
+  expect(existsSync(join(root,".pkm-assets","other.md"))).toBe(false);
+
+  const url = `${origin}/api/file?path=First.excalidraw`;
+  const read = await page.request.get(url);
+  const hydrated = JSON.parse(await read.text());
+  expect(hydrated.files["asset-one"].dataURL).toBe(dataURL);
+  expect(hydrated.files["asset-one"].pkmAsset).toBeUndefined();
+  hydrated.elements[0].x = 80;
+  const saved = await page.request.put(url,{
+    headers:{...headers,"If-Match":read.headers().etag},data:JSON.stringify(hydrated),
+  });
+  expect(saved.ok()).toBe(true);
+  expect(JSON.parse(readFileSync(scenePath,"utf8")).files["asset-one"].pkmAsset).toBe(asset);
+
+  await page.goto(`${origin}/diagram?path=First.excalidraw`);
+  await expect(page.locator("canvas.interactive")).toBeVisible();
+  const pending = page.waitForEvent("download");
+  await page.getByRole("button",{name:"Download standalone drawing"}).click();
+  const download = await pending;
+  expect(download.suggestedFilename()).toBe("First.excalidraw");
+  const portable = JSON.parse(readFileSync(await download.path(),"utf8"));
+  expect(portable.elements[0].x).toBe(80);
+  expect(portable.files["asset-one"].dataURL).toBe(dataURL);
+  expect(portable.files["asset-one"].pkmAsset).toBeUndefined();
+});

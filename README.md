@@ -52,11 +52,21 @@ Pull fetches before updating the branch. Resolve divergent
 history outside the running checkout. Do not edit the live checkout in
 another process.
 
-In a dedicated drawing window, **Publish** saves and commits that drawing,
-then pushes to the tracked branch. It stops before sending unrelated local
-commits; handle those in the Git tab. **Pull** is branch-wide, requires a
+In a dedicated drawing window, **Publish** saves and commits that drawing
+with its required image assets, then pushes to the tracked branch.
+It stops before sending unrelated local commits; handle those in the Git
+tab. **Pull** is branch-wide, requires a
 clean checkout, and reloads the drawing after a safe fast-forward. An external
 agent should edit and push from its own checkout.
+
+On save, PKM stores a drawing’s embedded images under `.pkm-assets/` at the
+root of the vault. Each filename is the SHA-256 digest of the image bytes;
+identical images share the same file. The scene keeps the original file ID,
+metadata and a `pkmAsset` digest instead of a `dataURL`. Keep the referenced
+assets with the scene when editing or moving it between repositories. Keep
+`.pkm-assets/` tracked and do not edit an asset in place. Use
+**Download standalone drawing** to get a regular `.excalidraw` file with
+the images embedded. There is no bulk migration or automatic asset deletion.
 
 ## Development and verification
 

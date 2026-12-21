@@ -191,6 +191,14 @@ warn before closing dirty work. Do not rely on unload requests for durability.
 Keep failed edits in memory and provide retry. Before release, test bounded
 browser draft recovery for crashes, quota errors and sensitive local data.
 
+Drawing saves persist immutable image bytes in the checkout’s `.pkm-assets/`
+directory before replacing the scene. The scene stores a `pkmAsset` SHA-256
+digest in place of each extracted image’s `dataURL`. Reads verify and hydrate
+those references without modifying the checkout. The editor and standalone
+downloads use embedded image data; the ETag identifies the stored scene.
+Managed assets are retained rather than garbage-collected when one scene no
+longer references them, since another scene or branch may still need them.
+
 On open, focus/visibility return, explicit refresh or pull, revalidate active
 content and invalidate inactive tabs. Ignore stale responses. Reload clean
 buffers; compare dirty ones without replacing them. On ambiguous timeout,

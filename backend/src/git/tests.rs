@@ -267,21 +267,154 @@ async fn fetch_only_updates_tracking_and_pull_preserves_local_work() {
 const DRAWING: &str = "diagrams/[test].excalidraw";
 
 fn save_drawing(fixture: &Fixture, title: &str) -> DrawingRevision {
+    save_drawing_with_asset(fixture, title, None)
+}
+
+fn save_asset(fixture: &Fixture, bytes: &str) -> String {
+    stdfs::create_dir_all(fixture.local.join(DRAWING_ASSETS_DIR)).unwrap();
+    let path = format!(
+        "{DRAWING_ASSETS_DIR}/{:x}",
+        Sha256::digest(bytes.as_bytes())
+    );
+    stdfs::write(fixture.local.join(&path), bytes).unwrap();
+    path
+}
+
+fn save_drawing_with_asset(fixture: &Fixture, title: &str, asset: Option<&str>) -> DrawingRevision {
     let path = fixture.local.join(DRAWING);
     stdfs::create_dir_all(path.parent().unwrap()).unwrap();
-    let scene = serde_json::json!({
+    let mut scene = serde_json::json!({
         "type": "excalidraw",
         "version": 2,
         "elements": [],
         "appState": { "name": title },
         "files": {},
     });
+    if let Some(asset) = asset {
+        scene["files"]["image"] = serde_json::json!({
+            "id": "image",
+            "created": 1,
+            "mimeType": "image/svg+xml",
+            "pkmAsset": asset_digest(asset).unwrap(),
+        });
+    }
     let bytes = serde_json::to_vec(&scene).unwrap();
     stdfs::write(path, &bytes).unwrap();
     DrawingRevision {
         path: DRAWING.to_owned(),
         revision: format!("\"{:x}\"", Sha256::digest(&bytes)),
     }
+}
+
+#[tokio::test]
+async fn publish_adds_only_referenced_assets_and_reuses_committed_blobs() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let svg = "<svg>\r\n</svg>\r\n";
+    let asset = save_asset(&fixture, svg);
+    let orphan = save_asset(&fixture, "<svg>orphan</svg>");
+    stdfs::write(fixture.local.join("note.md"), "unrelated draft\n").unwrap();
+
+    assert_eq!(
+        repo.publish_drawing(save_drawing_with_asset(&fixture, "First", Some(&asset)))
+            .await
+            .unwrap(),
+        PublishDrawing::Published
+    );
+    assert_eq!(
+        git(&fixture.bare, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        format!("{asset}\n{DRAWING}\n")
+    );
+    assert_eq!(git(&fixture.bare, &["show", &format!("HEAD:{asset}")]), svg);
+    assert_eq!(
+        stdfs::read_to_string(fixture.local.join(&orphan)).unwrap(),
+        "<svg>orphan</svg>"
+    );
+    assert_eq!(
+        repo.publish_drawing(save_drawing_with_asset(&fixture, "Second", Some(&asset)))
+            .await
+            .unwrap(),
+        PublishDrawing::Published
+    );
+    assert_eq!(
+        git(&fixture.bare, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        format!("{DRAWING}\n")
+    );
+    git(&fixture.other, &["pull", "--ff-only"]);
+    assert_eq!(
+        drawing_asset_paths(&fixture.other, DRAWING).unwrap(),
+        BTreeSet::from([asset])
+    );
+}
+
+#[tokio::test]
+async fn selected_drawing_commit_stages_its_assets_and_can_retry_the_exact_index() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let asset = save_asset(&fixture, "<svg/>");
+    let orphan = save_asset(&fixture, "<svg>orphan</svg>");
+    save_drawing_with_asset(&fixture, "Selected", Some(&asset));
+
+    // Simulate the index left after a failed selective commit.
+    git(&fixture.local, &["add", "--", DRAWING, &asset, &orphan]);
+    let mut retry = selection(&repo, &[DRAWING]).await;
+    retry.retry_staged = true;
+    assert_eq!(
+        repo.commit(retry).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    git(&fixture.local, &["restore", "--staged", "--", &orphan]);
+    let mut retry = selection(&repo, &[DRAWING]).await;
+    retry.retry_staged = true;
+    repo.commit(retry).await.unwrap();
+    assert_eq!(
+        git(&fixture.local, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        format!("{asset}\n{DRAWING}\n")
+    );
+
+    // A fresh commit adds the next drawing revision's new dependency.
+    save_drawing_with_asset(&fixture, "Next", Some(&orphan));
+    repo.commit(selection(&repo, &[DRAWING]).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&fixture.local, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        format!("{orphan}\n{DRAWING}\n")
+    );
+}
+
+#[tokio::test]
+async fn publish_refuses_ignored_assets_and_git_conversions_before_staging() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let remote = repo.head().await.unwrap();
+    let asset = save_asset(&fixture, "<svg>\r\n</svg>\r\n");
+    let ignored = fixture.local.join(".git/info/exclude");
+    stdfs::write(&ignored, format!("/{DRAWING_ASSETS_DIR}/\n")).unwrap();
+    let input = save_drawing_with_asset(&fixture, "Ignored", Some(&asset));
+    assert!(
+        repo.publish_drawing(input)
+            .await
+            .unwrap_err()
+            .1
+            .contains("ignored")
+    );
+    stdfs::write(ignored, "").unwrap();
+    stdfs::write(
+        fixture.local.join(".gitattributes"),
+        format!("{DRAWING_ASSETS_DIR}/* text eol=lf\n"),
+    )
+    .unwrap();
+    let input = save_drawing_with_asset(&fixture, "Normalized", Some(&asset));
+    assert!(
+        repo.publish_drawing(input)
+            .await
+            .unwrap_err()
+            .1
+            .contains("Git attributes")
+    );
+    assert!(repo.staged().await.unwrap().is_empty());
+    assert_eq!(repo.head().await.unwrap(), remote);
 }
 
 #[tokio::test]
@@ -391,12 +524,13 @@ async fn publish_retries_a_rejected_drawing_commit_without_a_duplicate() {
     let fixture = Fixture::new();
     let repo = fixture.repo().await;
     let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    let asset = save_asset(&fixture, "<svg/>");
     git(
         &fixture.bare,
         &["config", "receive.hideRefs", "refs/heads/main"],
     );
     assert!(matches!(
-        repo.publish_drawing(save_drawing(&fixture, "Pending"))
+        repo.publish_drawing(save_drawing_with_asset(&fixture, "Pending", Some(&asset)))
             .await
             .unwrap(),
         PublishDrawing::PushPending { message } if message.contains("Push was not confirmed")
@@ -407,7 +541,7 @@ async fn publish_retries_a_rejected_drawing_commit_without_a_duplicate() {
     git(&fixture.bare, &["config", "--unset", "receive.hideRefs"]);
 
     assert_eq!(
-        repo.publish_drawing(save_drawing(&fixture, "Newer"))
+        repo.publish_drawing(save_drawing_with_asset(&fixture, "Newer", Some(&asset)))
             .await
             .unwrap_err()
             .0,
@@ -415,13 +549,39 @@ async fn publish_retries_a_rejected_drawing_commit_without_a_duplicate() {
     );
     assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
     assert_eq!(
-        repo.publish_drawing(save_drawing(&fixture, "Pending"))
+        repo.publish_drawing(save_drawing_with_asset(&fixture, "Pending", Some(&asset)))
             .await
             .unwrap(),
         PublishDrawing::Published
     );
     assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), pending);
     assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), pending);
+}
+
+#[tokio::test]
+async fn publish_refuses_pending_commits_with_unrelated_or_wrong_asset_blobs() {
+    for wrong_blob in [false, true] {
+        let fixture = Fixture::new();
+        let repo = fixture.repo().await;
+        let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+        let asset = save_asset(&fixture, "<svg/>");
+        let input = save_drawing_with_asset(&fixture, "Pending", Some(&asset));
+        if wrong_blob {
+            stdfs::write(fixture.local.join(&asset), "<svg>wrong</svg>").unwrap();
+            git(&fixture.local, &["add", "--", DRAWING, &asset]);
+            stdfs::write(fixture.local.join(&asset), "<svg/>").unwrap();
+        } else {
+            let orphan = save_asset(&fixture, "<svg>orphan</svg>");
+            git(&fixture.local, &["add", "--", DRAWING, &asset, &orphan]);
+        }
+        git(&fixture.local, &["commit", "-m", "Unpublishable"]);
+        assert_eq!(
+            repo.publish_drawing(input).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+        assert!(repo.staged().await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

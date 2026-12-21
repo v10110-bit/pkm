@@ -1,7 +1,7 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  ArrowDown, ArrowUp, Check, CircleUserRound, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
+  ArrowDown, ArrowUp, Check, CircleUserRound, Download, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
   Moon, PanelLeft, Search, Sun, X,
 } from "lucide-react";
 import { Account, AuthGate } from "./Auth";
@@ -37,13 +37,13 @@ class EditorBoundary extends Component<{children:ReactNode;doc:DocumentBuffer}> 
     return <div className="vault-error" role="alert">
       <span>This document could not be rendered. Its source is still available.</span>
       <button onClick={()=>this.setState({failed:false})}>Retry editor</button>
-      <button onClick={()=>downloadDraft(this.props.doc)}>Download source</button>
+      <button onClick={()=>downloadDocument(this.props.doc)}>Download source</button>
     </div>;
   }
 }
 
-function downloadDraft(doc:DocumentBuffer) {
-  const url = URL.createObjectURL(new Blob([doc.value],{type:"text/plain"}));
+function downloadDocument(doc:DocumentBuffer) {
+  const url = URL.createObjectURL(new Blob([doc.value],{type:isDrawing(doc.path)?"application/json":"text/plain"}));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = leaf(doc.path);
@@ -109,7 +109,7 @@ function Errors({doc,reload}:{doc:DocumentBuffer;reload:()=>void}) {
   return <div className="vault-error" role="alert">
     <span>{doc.error} {message}</span>
     {doc.dirty && <button onClick={copy}>Save a copy</button>}
-    {doc.dirty && <button onClick={()=>downloadDraft(doc)}>Download draft</button>}
+    {doc.dirty && <button onClick={()=>downloadDocument(doc)}>Download draft</button>}
     {!doc.conflict && doc.dirty && <button onClick={doc.autosave}>Retry save</button>}
     <button onClick={()=>{
       if (!doc.dirty || confirm("Discard unsaved edits and load the server version?")) void doc.refresh(true);
@@ -244,11 +244,13 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
           </button>
           <button type="button" className="vault-sync-action"
             aria-label={sync.pushPending ? "Retry push" : "Publish drawing"}
-            title={sync.pushPending ? "Retry pushing the existing drawing commit" : "Commit this drawing and push to the tracked branch"}
+            title={sync.pushPending ? "Retry pushing the existing drawing commit" : "Commit this drawing and its new image assets, then push"}
             disabled={!doc.revision || !!sync.busy} onClick={()=>void sync.run("publish")}>
             <ArrowUp aria-hidden="true"/><span>{sync.pushPending ? "Retry push" : "Publish"}</span>
           </button>
         </>}
+        {drawing && <button type="button" aria-label="Download standalone drawing" title="Download standalone drawing with images"
+          disabled={!doc.revision} onClick={()=>downloadDocument(doc)}><Download aria-hidden="true"/></button>}
         {drawing && !dedicated && <>
           <button title={full?"Exit fullscreen":"Fullscreen"} onClick={()=>setFull(!full)}>{full?<Minimize/>:<Maximize/>}</button>
           <button title="Open diagram in separate window" onClick={()=>{

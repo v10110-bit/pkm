@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs::{File, Permissions},
     io::{self, Read, Write},
     os::{
@@ -26,12 +27,14 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::{App, Error};
 
+mod drawing;
 mod media;
 mod search;
 
 type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const DRAWING_ASSETS_DIR: &str = ".pkm-assets";
 const MAX_DEPTH: usize = 32;
 const MAX_PATH: usize = 4095;
 const MAX_TREE_ENTRIES: usize = 4096;
@@ -141,6 +144,13 @@ fn validate(path: &str, root_ok: bool) -> Result<()> {
     {
         return Err(error(StatusCode::BAD_REQUEST, "Invalid workspace path"));
     }
+    if path
+        .split('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(DRAWING_ASSETS_DIR))
+    {
+        return Err(blocked());
+    }
     Ok(())
 }
 
@@ -168,7 +178,7 @@ fn editable(ext: &str) -> bool {
     matches!(ext, "md" | "mmd" | "mermaid" | "excalidraw")
 }
 
-fn validate_edit(ext: &str, bytes: &[u8]) -> Result<()> {
+fn validate_edit_text(ext: &str, bytes: &[u8]) -> Result<()> {
     if !editable(ext) {
         return Err(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -180,23 +190,6 @@ fn validate_edit(ext: &str, bytes: &[u8]) -> Result<()> {
             StatusCode::UNPROCESSABLE_ENTITY,
             "Expected UTF-8 document",
         ));
-    }
-    if ext == "excalidraw" {
-        let scene: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid Excalidraw scene"))?;
-        if scene["type"] != "excalidraw"
-            || scene["version"]
-                .as_u64()
-                .is_none_or(|v| !(1..=2).contains(&v))
-            || !scene["elements"].is_array()
-            || !scene["appState"].is_object()
-            || scene.get("files").is_some_and(|files| !files.is_object())
-        {
-            return Err(error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Invalid Excalidraw scene",
-            ));
-        }
     }
     Ok(())
 }
@@ -212,13 +205,7 @@ fn require_revision(value: Option<&str>) -> Result<&str> {
 // The caller holds the workspace mutation guard and runs this off the async worker.
 pub(crate) fn check_drawing_revision(root: &Path, path: &str, expected: &str) -> Result<()> {
     validate(path, false)?;
-    let ext = extension(path);
-    if ext != "excalidraw" {
-        return Err(error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Only Excalidraw drawings can be published here",
-        ));
-    }
+    require_drawing(path)?;
     let entry = Workspace::open(root)?.get(path).map_err(stale_if_missing)?;
     if entry.dir {
         return Err(stale());
@@ -227,7 +214,26 @@ pub(crate) fn check_drawing_revision(root: &Path, path: &str, expected: &str) ->
     if revision(&bytes) != expected {
         return Err(stale());
     }
-    validate_edit(&ext, &bytes)
+    drawing::parse(&bytes)?;
+    Ok(())
+}
+
+// Like check_drawing_revision, this runs off the async worker under the workspace guard.
+pub(crate) fn drawing_asset_paths(root: &Path, path: &str) -> Result<BTreeSet<String>> {
+    validate(path, false)?;
+    require_drawing(path)?;
+    let workspace = Workspace::open(root)?;
+    drawing::asset_paths(&workspace, &workspace.get(path)?.bytes()?)
+}
+
+fn require_drawing(path: &str) -> Result<()> {
+    if extension(path) != "excalidraw" {
+        return Err(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected an Excalidraw drawing",
+        ));
+    }
+    Ok(())
 }
 
 fn fd_path(fd: &impl AsRawFd) -> PathBuf {
@@ -254,14 +260,18 @@ impl Entry {
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
-        if self.stat.st_size as u64 > MAX_FILE_BYTES as u64 {
+        self.bounded_bytes(MAX_FILE_BYTES)
+    }
+
+    fn bounded_bytes(&self, limit: usize) -> Result<Vec<u8>> {
+        if self.stat.st_size as u64 > limit as u64 {
             return Err(too_large());
         }
         let mut bytes = Vec::new();
         self.file()?
-            .take(MAX_FILE_BYTES as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > limit {
             return Err(too_large());
         }
         Ok(bytes)
@@ -343,9 +353,15 @@ impl Workspace {
         if entry.dir || revision(&entry.bytes()?) != expected {
             return Err(stale());
         }
-        validate_edit(&extension(path), bytes)?;
-        write_atomic(&parent, name, bytes, Some(entry.stat.st_mode & 0o777))?;
-        Ok(revision(bytes))
+        let ext = extension(path);
+        validate_edit_text(&ext, bytes)?;
+        let stored = if ext == "excalidraw" {
+            drawing::externalize(self, bytes)?
+        } else {
+            bytes.into()
+        };
+        write_atomic(&parent, name, &stored, Some(entry.stat.st_mode & 0o777))?;
+        Ok(revision(&stored))
     }
 
     fn create(&self, path: &str, directory: bool, bytes: &[u8]) -> Result<()> {
@@ -356,6 +372,14 @@ impl Workspace {
                 fs::mkdirat(parent, name, Mode::from_bits_truncate(0o755)).map_err(disk_error)?;
                 parent.sync_all()?;
                 Ok(())
+            } else if extension(path) == "excalidraw" {
+                match Self::entry(parent, name) {
+                    Ok(_) => return Err(disk_error(Errno::EXIST)),
+                    Err(err) if err.0 == StatusCode::NOT_FOUND => (),
+                    Err(err) => return Err(err),
+                }
+                let stored = drawing::externalize(self, bytes)?;
+                write_atomic(parent, name, &stored, None)
             } else {
                 write_atomic(parent, name, bytes, None)
             }
@@ -612,8 +636,16 @@ async fn get_file(
             .flat_map(|value| value.split(',').map(str::trim))
             .any(|value| value == "*" || value.strip_prefix("W/").unwrap_or(value) == revision);
         if matches {
+            if ext == "excalidraw" {
+                drawing::asset_paths(&workspace, &bytes)?;
+            }
             Ok((StatusCode::NOT_MODIFIED, headers).into_response())
         } else {
+            let bytes = if ext == "excalidraw" {
+                drawing::hydrate(&workspace, bytes)?
+            } else {
+                bytes
+            };
             Ok((headers, bytes).into_response())
         }
     })
@@ -677,7 +709,7 @@ async fn upload(
     blocking(app, move |workspace| {
         let ext = extension(&query.path);
         if editable(&ext) {
-            validate_edit(&ext, &bytes)?;
+            validate_edit_text(&ext, &bytes)?;
         } else if media::mime(&ext, &bytes).is_none() {
             return Err(error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

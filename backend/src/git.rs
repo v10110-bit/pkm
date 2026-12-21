@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{fs, io::AsyncReadExt, sync::Mutex, time::Instant};
 
-use crate::{App, Error};
+use crate::{
+    App, Error,
+    workspace::{DRAWING_ASSETS_DIR, check_drawing_revision, drawing_asset_paths},
+};
 use command::{DIFF_LIMIT, OUTPUT_LIMIT, Output};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -592,18 +595,14 @@ impl Repo {
         ]);
         digest.update(change.index_oid.as_bytes());
         let file = if let Some(metadata) = metadata {
-            if metadata.len() > MAX_FILE {
-                return Err(Error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "PKM can save this file, but GitHub does not accept files over 100 MiB in regular Git.".into(),
-                ));
-            }
+            check_file_size(metadata.len())?;
             digest.update(metadata.mode().to_le_bytes());
             let mut reader = fs::File::open(self.root.join(path))
                 .await?
                 .take(MAX_FILE + 1);
             let mut bytes = vec![0; 64 * 1024];
             let mut total = 0;
+            let mut asset_hash = asset_digest(path).map(|digest| (digest, Sha256::new()));
             loop {
                 let count = reader.read(&mut bytes).await?;
                 if count == 0 {
@@ -616,6 +615,16 @@ impl Repo {
                     ));
                 }
                 digest.update(&bytes[..count]);
+                if let Some((_, hash)) = &mut asset_hash {
+                    hash.update(&bytes[..count]);
+                }
+            }
+            if let Some((name, hash)) = asset_hash
+                && name != format!("{:x}", hash.finalize())
+            {
+                return Err(conflict(
+                    "A drawing asset does not match its stored digest.",
+                ));
             }
             let normalized = self.hash_file(path).await?;
             digest.update(normalized.as_bytes());
@@ -657,6 +666,165 @@ impl Repo {
         )
     }
 
+    async fn drawing_assets(
+        &self,
+        path: &str,
+        revision: Option<String>,
+    ) -> Result<BTreeSet<String>, Error> {
+        let root = self.root.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(revision) = revision {
+                check_drawing_revision(&root, &path, &revision)?;
+            }
+            drawing_asset_paths(&root, &path)
+        })
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Drawing asset check failed.".into(),
+            )
+        })?
+    }
+
+    // Compare the parent's blobs to the raw, validated assets. An existing
+    // digest path is immutable, even when its committed bytes are wrong.
+    async fn asset_additions(
+        &self,
+        paths: &BTreeSet<String>,
+        parent: Option<&str>,
+    ) -> Result<BTreeMap<String, StagedFile>, Error> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        for path in paths {
+            let file = self
+                .file_metadata(path)
+                .await?
+                .ok_or_else(unsupported_path)?;
+            check_file_size(file.len())?;
+            if file.len() == 0 {
+                return Err(conflict("Drawing assets cannot be empty."));
+            }
+            if file.mode() & 0o111 != 0 {
+                return Err(conflict(
+                    "Drawing assets must be regular, non-executable files.",
+                ));
+            }
+        }
+        let hashes = self
+            .local(
+                ["hash-object", "--no-filters", "--"]
+                    .into_iter()
+                    .chain(paths.iter().map(String::as_str)),
+                "Could not read the raw drawing assets.",
+            )
+            .await?;
+        let hashes = std::str::from_utf8(&hashes).map_err(|_| output_error())?;
+        if hashes.lines().count() != paths.len() || !hashes.lines().all(valid_oid) {
+            return Err(output_error());
+        }
+        let mut additions: BTreeMap<_, _> = paths
+            .iter()
+            .cloned()
+            .zip(hashes.lines().map(|oid| StagedFile {
+                oid: oid.to_owned(),
+                executable: false,
+            }))
+            .collect();
+        if let Some(parent) = parent {
+            let entries = self
+                .local(
+                    ["ls-tree", "-z", parent, "--"]
+                        .into_iter()
+                        .chain(paths.iter().map(String::as_str)),
+                    "Could not inspect the committed drawing assets.",
+                )
+                .await?;
+            for entry in nul_records(entries)? {
+                let (metadata, path) = entry.split_once('\t').ok_or_else(output_error)?;
+                let asset = additions.remove(path).ok_or_else(output_error)?;
+                if metadata.strip_prefix("100644 blob ") != Some(asset.oid.as_str()) {
+                    return Err(conflict(
+                        "A committed drawing asset differs from its stored bytes. Inspect it in a maintenance session.",
+                    ));
+                }
+            }
+        }
+        Ok(additions)
+    }
+
+    async fn review_asset_additions(
+        &self,
+        additions: &BTreeMap<String, StagedFile>,
+        changes: &[Change],
+    ) -> Result<(), Error> {
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let untracked: BTreeSet<_> = changes
+            .iter()
+            .filter(|change| change.index == '?')
+            .filter_map(|change| change.path.as_deref())
+            .collect();
+        if !additions
+            .keys()
+            .all(|path| untracked.contains(path.as_str()))
+        {
+            return Err(conflict(
+                "A required drawing asset is not tracked and cannot be staged. Check whether it is ignored.",
+            ));
+        }
+
+        let attributes = self
+            .local(
+                [
+                    "check-attr",
+                    "-z",
+                    "eol",
+                    "ident",
+                    "working-tree-encoding",
+                    "--",
+                ]
+                .into_iter()
+                .chain(additions.keys().map(String::as_str)),
+                "Could not check Git attributes for the drawing assets.",
+            )
+            .await?;
+        let conversion = || {
+            conflict(
+                "Git attributes may change a drawing asset's bytes. Exclude drawing assets from Git conversion.",
+            )
+        };
+        let mut attributes = nul_bytes(&attributes)?;
+        while let Some(_path) = attributes.next() {
+            let name = attributes.next().ok_or_else(output_error)?;
+            let value = attributes.next().ok_or_else(output_error)?;
+            if matches!((name, value), (b"eol", b"crlf") | (b"ident", b"set"))
+                || (name == b"working-tree-encoding" && !matches!(value, b"unspecified" | b"unset"))
+            {
+                return Err(conversion());
+            }
+        }
+        let filtered = self
+            .local(
+                ["hash-object", "--"]
+                    .into_iter()
+                    .chain(additions.keys().map(String::as_str)),
+                "Could not check the Git-formatted drawing assets.",
+            )
+            .await?;
+        if !std::str::from_utf8(&filtered)
+            .map_err(|_| output_error())?
+            .lines()
+            .eq(additions.values().map(|asset| asset.oid.as_str()))
+        {
+            return Err(conversion());
+        }
+        Ok(())
+    }
+
     async fn commit(&self, input: Commit) -> Result<(), Error> {
         let message = input.message.trim();
         if message.is_empty() || message.len() > 4096 || message.contains('\0') {
@@ -682,18 +850,13 @@ impl Repo {
             ));
         }
         let staged = self.staged().await?;
-        if input.retry_staged {
-            if !staged.keys().map(String::as_str).eq(paths.iter().copied()) {
-                return Err(conflict(
-                    "To commit the existing index, review and select every staged path.",
-                ));
-            }
-        } else if !staged.is_empty() {
+        if !input.retry_staged && !staged.is_empty() {
             return Err(conflict(
                 "The index already has staged changes. Review the existing index before committing.",
             ));
         }
         let mut expected = BTreeMap::new();
+        let mut assets = BTreeSet::new();
         for selection in &input.selections {
             let path = &selection.path;
             let change = state
@@ -715,14 +878,43 @@ impl Repo {
                     "A file changed after it was selected. Select the files again.",
                 ));
             }
-            expected.insert(
-                path.to_owned(),
-                if input.retry_staged {
-                    staged[path].clone()
-                } else {
-                    review.file
-                },
-            );
+            let file = if input.retry_staged {
+                staged
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| conflict("To commit the existing index, select staged paths."))?
+            } else {
+                review.file
+            };
+            if asset_digest(path).is_some() {
+                if file.is_none() {
+                    return Err(conflict("Committed drawing assets cannot be deleted here."));
+                }
+                assets.insert(path.clone());
+            } else if file.is_some()
+                && Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("excalidraw"))
+            {
+                assets.extend(self.drawing_assets(path, None).await?);
+            }
+            expected.insert(path.to_owned(), file);
+        }
+        let additions = self.asset_additions(&assets, state.head.as_deref()).await?;
+        if !input.retry_staged {
+            self.review_asset_additions(&additions, &state.changes)
+                .await?;
+        }
+        for path in expected.keys().filter(|path| asset_digest(path).is_some()) {
+            if !additions.contains_key(path) {
+                return Err(conflict("Committed drawing assets cannot be changed here."));
+            }
+        }
+        expected.extend(additions.into_iter().map(|(path, file)| (path, Some(file))));
+        if input.retry_staged && expected != staged {
+            return Err(conflict(
+                "To commit the existing index, review and select every staged path and verify the drawing assets.",
+            ));
         }
         self.commit_reviewed(&expected, state.head, input.retry_staged, message)
             .await
@@ -758,18 +950,7 @@ impl Repo {
 
     async fn publish_drawing(&self, input: DrawingRevision) -> Result<PublishDrawing, Error> {
         let DrawingRevision { path, revision } = input;
-        let root = self.root.clone();
-        let drawing = path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::workspace::check_drawing_revision(&root, &drawing, &revision)
-        })
-        .await
-        .map_err(|_| {
-            Error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Drawing revision check failed.".into(),
-            )
-        })??;
+        let assets = self.drawing_assets(&path, Some(revision)).await?;
 
         let state = self.status().await?;
         state.ready()?;
@@ -793,9 +974,11 @@ impl Repo {
             .changes
             .iter()
             .find(|change| change.path.as_deref() == Some(path.as_str()));
+        let additions = self.asset_additions(&assets, Some(&target)).await?;
 
         let publish_head = if head != target {
-            self.verify_drawing_commit(&path, head, &target).await?;
+            self.verify_drawing_commit(&path, head, &target, &additions)
+                .await?;
             if change.is_some() {
                 return Err(conflict(
                     "The pending drawing commit has newer local edits. Handle the pending commit in the Git tab before publishing again.",
@@ -812,19 +995,27 @@ impl Repo {
                 .await?
                 .ok_or_else(|| stale("The drawing was removed. Reload it before publishing."))?;
             let review = self.review(&path, change, Some(&metadata)).await?;
-            self.commit_reviewed(
-                &BTreeMap::from([(path.clone(), review.file)]),
-                Some(target.clone()),
-                false,
-                "Publish drawing",
-            )
-            .await?;
+            self.review_asset_additions(&additions, &state.changes)
+                .await?;
+            let mut expected = BTreeMap::from([(path.clone(), review.file)]);
+            expected.extend(
+                additions
+                    .iter()
+                    .map(|(path, file)| (path.clone(), Some(file.clone()))),
+            );
+            self.commit_reviewed(&expected, Some(target.clone()), false, "Publish drawing")
+                .await?;
             let committed = self.head().await?.ok_or_else(output_error)?;
-            self.verify_drawing_commit(&path, &committed, &target)
+            self.verify_drawing_commit(&path, &committed, &target, &additions)
                 .await?;
             committed
         } else {
             self.verify_unchanged_drawing(&path, head).await?;
+            if !additions.is_empty() {
+                return Err(conflict(
+                    "The committed drawing is missing required assets.",
+                ));
+            }
             return Ok(PublishDrawing::UpToDate);
         };
 
@@ -839,6 +1030,7 @@ impl Repo {
         path: &str,
         head: &str,
         parent: &str,
+        additions: &BTreeMap<String, StagedFile>,
     ) -> Result<(), Error> {
         let history_conflict = || {
             conflict(
@@ -866,6 +1058,7 @@ impl Repo {
                     "diff-tree",
                     "--no-commit-id",
                     "--raw",
+                    "--no-abbrev",
                     "--no-renames",
                     "--ignore-submodules=none",
                     "-r",
@@ -879,29 +1072,42 @@ impl Repo {
             .await?;
         let mut records = nul_bytes(&changes)?;
         let mut drawing_changed = false;
-        // Check for unrelated empty trees too. Only the drawing's ancestor
-        // directories may differ.
+        let mut required: BTreeSet<_> = additions.keys().map(|path| path.as_bytes()).collect();
+        // Check for unrelated empty trees too. Only ancestors of the allowed
+        // paths and the exact new asset blobs may differ.
         while let Some(header) = records.next() {
             let changed = records.next().ok_or_else(output_error)?;
-            let mut fields = header.split(|byte| *byte == b' ');
-            let old_mode = fields.next();
-            let new_mode = fields.next();
+            let fields: Vec<_> = header.split(|byte| *byte == b' ').collect();
+            let [old_mode, new_mode, _, new_oid, status] = fields.as_slice() else {
+                return Err(output_error());
+            };
             if changed == path.as_bytes()
-                && matches!(new_mode, Some(b"100644" | b"100755"))
+                && matches!(*new_mode, b"100644" | b"100755")
                 && !drawing_changed
             {
                 drawing_changed = true;
-            } else if !(matches!(old_mode, Some(b":000000" | b":040000"))
-                && new_mode == Some(b"040000")
-                && path
+            } else if *old_mode == b":000000"
+                && *new_mode == b"100644"
+                && *status == b"A"
+                && std::str::from_utf8(changed)
+                    .ok()
+                    .and_then(|path| additions.get(path))
+                    .is_some_and(|asset| asset.oid.as_bytes() == *new_oid)
+                && required.remove(changed)
+            {
+                continue;
+            } else if !(matches!(*old_mode, b":000000" | b":040000")
+                && *new_mode == b"040000"
+                && (path
                     .as_bytes()
                     .strip_prefix(changed)
-                    .is_some_and(|suffix| suffix.starts_with(b"/")))
+                    .is_some_and(|suffix| suffix.starts_with(b"/"))
+                    || (!additions.is_empty() && changed == DRAWING_ASSETS_DIR.as_bytes())))
             {
                 return Err(history_conflict());
             }
         }
-        if !drawing_changed {
+        if !drawing_changed || !required.is_empty() {
             return Err(history_conflict());
         }
         Ok(())
@@ -1206,6 +1412,11 @@ fn valid_oid(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+fn asset_digest(path: &str) -> Option<&str> {
+    let (dir, digest) = path.split_once('/')?;
+    (dir == DRAWING_ASSETS_DIR && digest.len() == 64 && valid_oid(digest)).then_some(digest)
+}
+
 fn object_id(bytes: Vec<u8>) -> Result<String, Error> {
     let mut id = String::from_utf8(bytes).map_err(|_| output_error())?;
     if id.ends_with('\n') {
@@ -1233,6 +1444,17 @@ fn valid_path(path: &str) -> bool {
 fn check_path(path: &str) -> Result<(), Error> {
     if !valid_path(path) {
         return Err(bad_request("That Git path is invalid or unsupported."));
+    }
+    Ok(())
+}
+
+fn check_file_size(size: u64) -> Result<(), Error> {
+    if size > MAX_FILE {
+        return Err(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PKM can save this file, but GitHub does not accept files over 100 MiB in regular Git."
+                .into(),
+        ));
     }
     Ok(())
 }
