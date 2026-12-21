@@ -1,0 +1,96 @@
+.pkm-git-panel {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 10px;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.pkm-git-panel p { margin: 8px 0; overflow-wrap: anywhere; }
+.pkm-git-note { color: var(--muted); }
+.pkm-git-error { color: var(--text); border-inline-start: 2px solid #d56e68; padding-inline-start: 7px; }
+
+.pkm-git-heading,
+.pkm-git-actions,
+.pkm-git-indicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pkm-git-heading strong,
+.pkm-git-indicator span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pkm-git-panel button,
+.pkm-git-indicator {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 7px;
+}
+
+.pkm-git-panel button:enabled:hover,
+.pkm-git-indicator:hover { background: var(--hover); }
+.pkm-git-panel button:disabled { opacity: 0.55; }
+.pkm-git-indicator { width: 100%; text-align: left; }
+.pkm-git-indicator small { color: var(--muted); white-space: nowrap; }
+.pkm-git-actions { margin-block: 8px; }
+
+.pkm-git-paths { list-style: none; margin: 0; padding: 0; }
+.pkm-git-paths li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border-bottom: 1px solid var(--border);
+}
+.pkm-git-paths input { accent-color: var(--accent); margin: 0 2px; }
+.pkm-git-paths button {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.pkm-git-paths button[aria-pressed="true"] { background: var(--hover); }
+.pkm-git-paths small { display: block; color: var(--muted); font-size: 11px; }
+
+.pkm-git-diff {
+  margin-block: 10px;
+  padding: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.pkm-git-diff h4 { margin: 7px 0 4px; font-size: 12px; }
+.pkm-git-diff pre {
+  margin: 0;
+  overflow: auto;
+  max-height: 230px;
+  font-size: 11px;
+  line-height: 1.4;
+  tab-size: 4;
+}
+
+.pkm-git-commit { display: grid; gap: 6px; margin-block: 12px; }
+.pkm-git-commit textarea {
+  display: block;
+  resize: vertical;
+  min-width: 0;
+  font: inherit;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+}
+.pkm-git-commit button { justify-self: start; border-color: var(--accent); }

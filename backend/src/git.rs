@@ -1,0 +1,1105 @@
+mod command;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    future::Future,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Query, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{fs, io::AsyncReadExt, sync::Mutex, time::Instant};
+
+use crate::{App, Error};
+use command::{DIFF_LIMIT, OUTPUT_LIMIT, Output};
+
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(8);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(55);
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_SELECTION: usize = 64;
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/git/status", get(status))
+        .route("/git/diff", get(diff))
+        .route(
+            "/git/commit",
+            post(commit).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/git/fetch", post(fetch))
+        .route("/git/pull", post(pull))
+        .route("/git/push", post(push))
+}
+
+async fn locked<T, F>(
+    root: PathBuf,
+    lock: Arc<Mutex<()>>,
+    read: bool,
+    action: impl FnOnce(Repo) -> F + Send + 'static,
+) -> Result<Json<T>, Error>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, Error>> + Send + 'static,
+{
+    let wait = if read { 750 } else { 350 };
+    let guard = tokio::time::timeout(Duration::from_millis(wait), lock.lock_owned())
+        .await
+        .map_err(|_| {
+            conflict("The workspace is busy. Retry when the current save or Git action finishes.")
+        })?;
+    // Dropping the HTTP request must not release the guard while Git can still write.
+    tokio::spawn(async move {
+        let _guard = guard;
+        action(Repo::open(root).await?).await
+    })
+    .await
+    .map_err(|_| {
+        Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Git action interrupted.".into(),
+        )
+    })?
+    .map(Json)
+}
+
+async fn status(State(app): State<App>) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, true, |repo| async move {
+        repo.status().await
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    path: String,
+}
+
+async fn diff(State(app): State<App>, Query(query): Query<DiffQuery>) -> Result<Json<Diff>, Error> {
+    locked(app.root, app.lock, true, |repo| async move {
+        repo.diff(&query.path).await
+    })
+    .await
+}
+
+async fn commit(State(app): State<App>, Json(input): Json<Commit>) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.commit(input).await?;
+        repo.status().await
+    })
+    .await
+}
+
+async fn fetch(State(app): State<App>) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        let upstream = repo.status().await?.require_upstream()?;
+        repo.fetch(&upstream).await?;
+        repo.status().await
+    })
+    .await
+}
+
+async fn pull(State(app): State<App>) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.pull().await?;
+        repo.status().await
+    })
+    .await
+}
+
+async fn push(State(app): State<App>) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.push().await?;
+        repo.status().await
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct Status {
+    head: Option<String>,
+    branch: Option<String>,
+    upstream: Option<Upstream>,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    operation: Option<&'static str>,
+    changes: Vec<Change>,
+}
+
+impl Status {
+    fn ready(&self) -> Result<(), Error> {
+        if self.operation.is_some() || self.changes.iter().any(|change| change.conflict) {
+            return Err(conflict(
+                "An unfinished Git operation needs attention in a maintenance session.",
+            ));
+        }
+        if self.branch.is_none() {
+            return Err(conflict(
+                "Check out the configured branch in a maintenance session.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_upstream(&self) -> Result<Upstream, Error> {
+        self.upstream.clone().ok_or_else(|| {
+            conflict("Configure origin and its matching upstream branch in a maintenance session.")
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Upstream {
+    branch: String,
+}
+
+impl Upstream {
+    fn remote_ref(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+
+    fn local_ref(&self) -> String {
+        format!("refs/remotes/origin/{}", self.branch)
+    }
+}
+
+#[derive(Serialize)]
+struct Change {
+    path: Option<String>,
+    index: char,
+    worktree: char,
+    conflict: bool,
+    #[serde(skip)]
+    index_oid: String,
+    #[serde(skip)]
+    index_executable: bool,
+    #[serde(skip)]
+    regular: bool,
+}
+
+#[derive(Serialize)]
+struct Diff {
+    head: Option<String>,
+    revision: Option<String>,
+    staged: String,
+    unstaged: String,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    head: Option<String>,
+    message: String,
+    selections: Vec<Selection>,
+    #[serde(default)]
+    retry_staged: bool,
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    path: String,
+    revision: String,
+}
+
+struct Review {
+    revision: String,
+    file: Option<StagedFile>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StagedFile {
+    oid: String,
+    executable: bool,
+}
+
+struct Repo {
+    root: PathBuf,
+    config: BTreeMap<String, String>,
+    deadline: Instant,
+}
+
+impl Repo {
+    async fn open(root: PathBuf) -> Result<Self, Error> {
+        let deadline = Instant::now() + ACTION_TIMEOUT;
+        let metadata = fs::symlink_metadata(&root)
+            .await
+            .map_err(|_| checkout_error())?;
+        let git_dir = root.join(".git");
+        let git_meta = fs::symlink_metadata(&git_dir)
+            .await
+            .map_err(|_| checkout_error())?;
+        // SAFETY: geteuid has no preconditions or arguments.
+        let owner = unsafe { libc::geteuid() };
+        if !root.is_absolute()
+            || !metadata.is_dir()
+            || metadata.uid() != owner
+            || !git_meta.is_dir()
+            || git_meta.uid() != owner
+        {
+            return Err(checkout_error());
+        }
+        for marker in [
+            "commondir",
+            "config.worktree",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+        ] {
+            if exists(&git_dir.join(marker)).await? {
+                return Err(checkout_error());
+            }
+        }
+        let config_path = git_dir.join("config");
+        let metadata = fs::symlink_metadata(&config_path)
+            .await
+            .map_err(|_| checkout_error())?;
+        if !metadata.is_file() || metadata.uid() != owner || metadata.nlink() != 1 {
+            return Err(checkout_error());
+        }
+        let output = command::run(
+            None,
+            [
+                OsStr::new("config"),
+                OsStr::new("--no-includes"),
+                OsStr::new("--file"),
+                config_path.as_os_str(),
+                OsStr::new("--null"),
+                OsStr::new("--list"),
+            ],
+            32 * 1024,
+            LOCAL_TIMEOUT,
+        )
+        .await?;
+        let mut config = BTreeMap::new();
+        for record in nul_records(checked(
+            output,
+            "Could not read the dedicated Git configuration.",
+        )?)? {
+            let (key, value) = record.split_once('\n').ok_or_else(config_error)?;
+            if !allowed_config(key, value)
+                || config.insert(key.to_owned(), value.to_owned()).is_some()
+            {
+                return Err(config_error());
+            }
+        }
+        Ok(Self {
+            root,
+            config,
+            deadline,
+        })
+    }
+
+    async fn run(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        limit: usize,
+        duration: Duration,
+    ) -> Result<Output, Error> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(command::timeout_error());
+        }
+        command::run(Some(&self.root), args, limit, duration.min(remaining)).await
+    }
+
+    async fn local(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        failure: &'static str,
+    ) -> Result<Vec<u8>, Error> {
+        checked(self.run(args, OUTPUT_LIMIT, LOCAL_TIMEOUT).await?, failure)
+    }
+
+    async fn head(&self) -> Result<Option<String>, Error> {
+        self.commit_at("HEAD^{commit}").await
+    }
+
+    async fn commit_at(&self, revision: &str) -> Result<Option<String>, Error> {
+        let output = self
+            .run(
+                ["rev-parse", "--verify", "--quiet", revision],
+                256,
+                LOCAL_TIMEOUT,
+            )
+            .await?;
+        if output.code == Some(1) && output.bytes.is_empty() {
+            return Ok(None);
+        }
+        object_id(checked(output, "Could not read the Git revision.")?).map(Some)
+    }
+
+    async fn operation(&self) -> Result<Option<&'static str>, Error> {
+        for (marker, operation) in [
+            ("MERGE_HEAD", "Merge"),
+            ("MERGE_AUTOSTASH", "Merge autostash"),
+            ("CHERRY_PICK_HEAD", "Cherry-pick"),
+            ("REVERT_HEAD", "Revert"),
+            ("rebase-merge", "Rebase"),
+            ("rebase-apply", "Rebase or apply"),
+            ("sequencer", "Sequencer"),
+            ("BISECT_START", "Bisect"),
+            ("index.lock", "Index lock"),
+            ("HEAD.lock", "HEAD lock"),
+        ] {
+            if exists(&self.root.join(".git").join(marker)).await? {
+                return Ok(Some(operation));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn changes(&self) -> Result<Vec<Change>, Error> {
+        let bytes = self
+            .local(
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--no-renames",
+                    "--untracked-files=all",
+                    "--ignore-submodules=dirty",
+                ],
+                "Could not read Git status.",
+            )
+            .await?;
+        nul_bytes(&bytes)?.map(parse_change).collect()
+    }
+
+    async fn status(&self) -> Result<Status, Error> {
+        let head = self.head().await?;
+        let output = self
+            .run(["symbolic-ref", "--quiet", "HEAD"], 4096, LOCAL_TIMEOUT)
+            .await?;
+        let branch = if output.code == Some(1) {
+            None
+        } else {
+            let full = String::from_utf8(checked(output, "Could not read the current branch.")?)
+                .map_err(|_| output_error())?;
+            Some(
+                full.strip_prefix("refs/heads/")
+                    .and_then(|branch| branch.strip_suffix('\n'))
+                    .filter(|branch| !branch.chars().any(char::is_control))
+                    .ok_or_else(config_error)?
+                    .to_owned(),
+            )
+        };
+        let upstream = branch.as_ref().and_then(|branch| {
+            let remote = self.config.get(&format!("branch.{branch}.remote"))?;
+            let merge = self.config.get(&format!("branch.{branch}.merge"))?;
+            let upstream = Upstream {
+                branch: branch.clone(),
+            };
+            (remote == "origin"
+                && *merge == upstream.remote_ref()
+                && self.config.contains_key("remote.origin.url"))
+            .then_some(upstream)
+        });
+        let mut ahead = None;
+        let mut behind = None;
+        if let (Some(head), Some(upstream)) = (&head, &upstream)
+            && let Some(target) = self.upstream_head(upstream).await?
+        {
+            let range = format!("{head}...{target}");
+            let counts = self
+                .local(
+                    ["rev-list", "--left-right", "--count", &range],
+                    "Could not compare the known upstream and local branch.",
+                )
+                .await?;
+            let mut counts = std::str::from_utf8(&counts)
+                .map_err(|_| output_error())?
+                .split_whitespace();
+            ahead = Some(
+                counts
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(output_error)?,
+            );
+            behind = Some(
+                counts
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(output_error)?,
+            );
+        }
+        Ok(Status {
+            head,
+            branch,
+            upstream,
+            ahead,
+            behind,
+            operation: self.operation().await?,
+            changes: self.changes().await?,
+        })
+    }
+
+    async fn upstream_head(&self, upstream: &Upstream) -> Result<Option<String>, Error> {
+        let revision = format!("{}^{{commit}}", upstream.local_ref());
+        self.commit_at(&revision).await
+    }
+
+    async fn verify_index_flags(&self) -> Result<(), Error> {
+        let flags = self
+            .local(["ls-files", "-v", "-z"], "Could not inspect index flags.")
+            .await?;
+        if nul_bytes(&flags)?.any(|entry| entry.first() != Some(&b'H')) {
+            return Err(conflict(
+                "The index contains hidden or unresolved entries. Inspect it in a maintenance session.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn diff(&self, path: &str) -> Result<Diff, Error> {
+        check_path(path)?;
+        let head = self.head().await?;
+        let changes = self.changes().await?;
+        let change = changes
+            .iter()
+            .find(|change| change.path.as_deref() == Some(path))
+            .ok_or_else(|| stale("That path is no longer changed. Refresh Git status."))?;
+        if !change.regular {
+            return Err(unsupported_path());
+        }
+        let metadata = self.file_metadata(path).await?;
+        let revision = if change.conflict {
+            None
+        } else {
+            Some(self.review(path, change, metadata.as_ref()).await?.revision)
+        };
+        let mut staged = String::new();
+        let mut unstaged = String::new();
+        let mut truncated = false;
+        if change.index != '.' && change.index != '?' && !change.conflict {
+            let output = self.patch(["--cached", "--", path], 0).await?;
+            staged = String::from_utf8_lossy(&output.bytes).into_owned();
+            truncated = output.truncated;
+        }
+        if change.worktree != '.' {
+            let output = if change.index == '?' {
+                self.patch(["--no-index", "--", "/dev/null", &format!("./{path}")], 1)
+                    .await?
+            } else {
+                self.patch(["--", path], 0).await?
+            };
+            unstaged = String::from_utf8_lossy(&output.bytes).into_owned();
+            truncated |= output.truncated;
+        }
+        Ok(Diff {
+            head,
+            revision,
+            staged,
+            unstaged,
+            truncated,
+        })
+    }
+
+    async fn patch<const N: usize>(&self, args: [&str; N], success: i32) -> Result<Output, Error> {
+        let prefix = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-color",
+        ];
+        let output = self
+            .run(prefix.into_iter().chain(args), DIFF_LIMIT, LOCAL_TIMEOUT)
+            .await?;
+        if !output.truncated && output.code != Some(success) {
+            return Err(conflict(
+                "Could not display this diff. Refresh status or inspect it in a maintenance session.",
+            ));
+        }
+        Ok(output)
+    }
+
+    // The operator owns the dedicated checkout; mutations are serialized with the
+    // workspace lock, and no shell/editor is permitted to write it while running.
+    async fn file_metadata(&self, path: &str) -> Result<Option<std::fs::Metadata>, Error> {
+        let mut current = self.root.clone();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            current.push(part);
+            let metadata = match fs::symlink_metadata(&current).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(unsupported_path()),
+            };
+            if parts.peek().is_none() {
+                if metadata.is_file() && metadata.nlink() == 1 {
+                    return Ok(Some(metadata));
+                }
+                return Err(unsupported_path());
+            }
+            if !metadata.is_dir() || exists(&current.join(".git")).await? {
+                return Err(unsupported_path());
+            }
+        }
+        Err(unsupported_path())
+    }
+
+    async fn review(
+        &self,
+        path: &str,
+        change: &Change,
+        metadata: Option<&std::fs::Metadata>,
+    ) -> Result<Review, Error> {
+        let mut digest = Sha256::new();
+        digest.update([
+            change.index as u8,
+            change.worktree as u8,
+            change.index_executable.into(),
+        ]);
+        digest.update(change.index_oid.as_bytes());
+        let file = if let Some(metadata) = metadata {
+            if metadata.len() > MAX_FILE {
+                return Err(Error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "File is too large for Git review in the browser.".into(),
+                ));
+            }
+            digest.update(metadata.mode().to_le_bytes());
+            let mut reader = fs::File::open(self.root.join(path))
+                .await?
+                .take(MAX_FILE + 1);
+            let mut bytes = vec![0; 64 * 1024];
+            let mut total = 0;
+            loop {
+                let count = reader.read(&mut bytes).await?;
+                if count == 0 {
+                    break;
+                }
+                total += count as u64;
+                if total > MAX_FILE {
+                    return Err(stale(
+                        "A selected file grew during review. Refresh and retry.",
+                    ));
+                }
+                digest.update(&bytes[..count]);
+            }
+            let normalized = object_id(
+                self.local(
+                    [
+                        "hash-object",
+                        &format!("--path={path}"),
+                        "--",
+                        &format!("./{path}"),
+                    ],
+                    "Could not read the Git-formatted file contents.",
+                )
+                .await?,
+            )?;
+            digest.update(normalized.as_bytes());
+            let executable = if self
+                .config
+                .get("core.filemode")
+                .is_some_and(|value| value == "false")
+            {
+                change.index_executable
+            } else {
+                metadata.mode() & 0o100 != 0
+            };
+            Some(StagedFile {
+                oid: normalized,
+                executable,
+            })
+        } else {
+            digest.update(b"deleted");
+            None
+        };
+        Ok(Review {
+            revision: format!("{:x}", digest.finalize()),
+            file,
+        })
+    }
+
+    async fn commit(&self, input: Commit) -> Result<(), Error> {
+        let message = input.message.trim();
+        if message.is_empty() || message.len() > 4096 || message.contains('\0') {
+            return Err(bad_request("Enter a commit message of 1–4096 bytes."));
+        }
+        if input.selections.is_empty() || input.selections.len() > MAX_SELECTION {
+            return Err(bad_request("Select between 1 and 64 reviewed paths."));
+        }
+        let mut paths = BTreeSet::new();
+        for selection in &input.selections {
+            check_path(&selection.path)?;
+            if !paths.insert(selection.path.as_str()) {
+                return Err(bad_request("Select each path only once."));
+            }
+        }
+
+        let state = self.status().await?;
+        state.ready()?;
+        self.verify_index_flags().await?;
+        if state.head != input.head {
+            return Err(stale(
+                "HEAD changed since review. Refresh and review the selection again.",
+            ));
+        }
+        let staged = self.staged().await?;
+        if input.retry_staged {
+            if !staged.keys().map(String::as_str).eq(paths.iter().copied()) {
+                return Err(conflict(
+                    "To commit the existing index, review and select every staged path.",
+                ));
+            }
+        } else if !staged.is_empty() {
+            return Err(conflict(
+                "The index already has staged changes. Review the existing index before committing.",
+            ));
+        }
+        let mut expected = BTreeMap::new();
+        for selection in &input.selections {
+            let path = &selection.path;
+            let change = state
+                .changes
+                .iter()
+                .find(|change| change.path.as_ref() == Some(path))
+                .ok_or_else(|| {
+                    stale("A selected path is no longer changed. Refresh and review it again.")
+                })?;
+            if !change.regular || (input.retry_staged && change.worktree != '.') {
+                return Err(conflict(
+                    "This selection includes an unsupported path or staged content with further edits.",
+                ));
+            }
+            let metadata = self.file_metadata(path).await?;
+            let review = self.review(path, change, metadata.as_ref()).await?;
+            if review.revision != selection.revision {
+                return Err(stale(
+                    "A selected file changed since review. Refresh and review it again.",
+                ));
+            }
+            expected.insert(
+                path.to_owned(),
+                if input.retry_staged {
+                    staged[path].clone()
+                } else {
+                    review.file
+                },
+            );
+        }
+        if !input.retry_staged {
+            self.local(
+                ["add", "-A", "--"].into_iter().chain(paths),
+                "Git could not stage the selection. Refresh status and review the index.",
+            )
+            .await?;
+        }
+        if self.staged().await? != expected || self.head().await? != state.head {
+            return Err(conflict(
+                "The staged content differs from the review. No commit was made; inspect the index.",
+            ));
+        }
+        self.local(
+            ["commit", "--no-verify", "--no-gpg-sign", "--cleanup=verbatim", "-m", message],
+            "Git did not confirm the commit. Refresh status and check the commit identity and staged files before retrying.",
+        ).await?;
+        Ok(())
+    }
+
+    async fn staged(&self) -> Result<BTreeMap<String, Option<StagedFile>>, Error> {
+        let entries = self
+            .local(
+                [
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "-z",
+                    "--no-ext-diff",
+                ],
+                "Could not inspect the index.",
+            )
+            .await?;
+        let mut records = nul_bytes(&entries)?;
+        let mut staged = BTreeMap::new();
+        while let Some(header) = records.next() {
+            let header = std::str::from_utf8(header).map_err(|_| output_error())?;
+            let fields: Vec<_> = header.split_whitespace().collect();
+            let path = records
+                .next()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|path| valid_path(path))
+                .ok_or_else(unsupported_path)?;
+            let blob = match fields.as_slice() {
+                [_, "000000", _, _, "D"] => None,
+                [_, mode @ ("100644" | "100755"), _, id, "A" | "M"] if valid_oid(id) => {
+                    Some(StagedFile {
+                        oid: (*id).to_owned(),
+                        executable: *mode == "100755",
+                    })
+                }
+                _ => {
+                    return Err(conflict(
+                        "The index contains unsupported staged changes. Inspect it in a maintenance session.",
+                    ));
+                }
+            };
+            staged.insert(path.to_owned(), blob);
+        }
+        Ok(staged)
+    }
+
+    async fn fetch(&self, upstream: &Upstream) -> Result<(), Error> {
+        let refspec = format!("+{}:{}", upstream.remote_ref(), upstream.local_ref());
+        checked(
+            self.run(
+                [
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "origin",
+                    &refspec,
+                ],
+                OUTPUT_LIMIT,
+                Duration::from_secs(40),
+            )
+            .await?,
+            "Fetch failed. Check the origin branch, SSH key and host key in a maintenance session.",
+        )?;
+        Ok(())
+    }
+
+    async fn pull(&self) -> Result<(), Error> {
+        let state = self.status().await?;
+        state.ready()?;
+        let head = state.head.as_deref().ok_or_else(|| {
+            conflict("Pull requires existing history. Clone the configured remote to start from its history.")
+        })?;
+        self.verify_index_flags().await?;
+        if !state.changes.is_empty() {
+            return Err(conflict(
+                "Pull requires a clean working tree and index. Commit or resolve local changes first.",
+            ));
+        }
+        let upstream = state.require_upstream()?;
+        self.fetch(&upstream).await?;
+        let target = self
+            .upstream_head(&upstream)
+            .await?
+            .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
+        if head == target {
+            return Ok(());
+        }
+        let range = format!("{head}...{target}");
+        let counts = self
+            .local(
+                ["rev-list", "--left-right", "--count", &range],
+                "Could not compare local and upstream history.",
+            )
+            .await?;
+        let counts = std::str::from_utf8(&counts).map_err(|_| output_error())?;
+        let (ahead, behind) = counts.trim().split_once('\t').ok_or_else(output_error)?;
+        if behind == "0" {
+            return Ok(());
+        }
+        if ahead != "0" {
+            return Err(conflict(
+                "Local and upstream history diverged. Resolve in a separate clone or maintenance session.",
+            ));
+        }
+        self.verify_tree(head, true).await?;
+        self.verify_tree(&target, false).await?;
+        self.local(
+            ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", "--no-edit", &target],
+            "Pull could not fast-forward. Check for ignored files that overlap upstream paths or inspect the checkout in a maintenance session.",
+        ).await?;
+        Ok(())
+    }
+
+    async fn verify_tree(&self, tree: &str, check_files: bool) -> Result<(), Error> {
+        let entries = self
+            .local(
+                ["ls-tree", "-r", "-z", tree],
+                "Could not inspect the checkout tree.",
+            )
+            .await?;
+        for entry in nul_records(entries)? {
+            let (metadata, path) = entry.split_once('\t').ok_or_else(output_error)?;
+            if !(metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob "))
+                || !valid_path(path)
+            {
+                return Err(conflict(
+                    "The Git tree contains unsupported paths, symlinks, or submodules. Inspect it in a maintenance session.",
+                ));
+            }
+            if check_files && self.file_metadata(path).await?.is_none() {
+                return Err(conflict(
+                    "A tracked file is missing. Refresh status and inspect the checkout before pulling.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn push(&self) -> Result<(), Error> {
+        let state = self.status().await?;
+        state.ready()?;
+        if state.head.is_none() {
+            return Err(conflict("Create an initial commit before pushing."));
+        }
+        let upstream = state.require_upstream()?;
+        let refspec = format!("{}:{}", upstream.remote_ref(), upstream.remote_ref());
+        checked(
+            self.run(
+                [
+                    "push",
+                    "--no-verify",
+                    "--no-recurse-submodules",
+                    "--no-follow-tags",
+                    "origin",
+                    &refspec,
+                ],
+                OUTPUT_LIMIT,
+                Duration::from_secs(40),
+            )
+            .await?,
+            "Push was not confirmed. Check the SSH configuration and fetch to inspect the upstream; pushes are never forced.",
+        )?;
+        Ok(())
+    }
+}
+
+fn parse_change(record: &[u8]) -> Result<Change, Error> {
+    if let Some(path) = record.strip_prefix(b"? ") {
+        return Ok(Change {
+            path: std::str::from_utf8(path)
+                .ok()
+                .filter(|path| valid_path(path))
+                .map(str::to_owned),
+            index: '?',
+            worktree: '?',
+            conflict: false,
+            index_oid: String::new(),
+            index_executable: false,
+            regular: true,
+        });
+    }
+    let conflict = record.starts_with(b"u ");
+    let fields: Vec<_> = record
+        .splitn(if conflict { 11 } else { 9 }, |byte| *byte == b' ')
+        .collect();
+    let (xy, modes, oid, index_executable, path) = match fields.as_slice() {
+        [b"1", xy, b"N...", head, index, worktree, _, oid, path] => (
+            *xy,
+            vec![*head, *index, *worktree],
+            *oid,
+            *index == b"100755",
+            *path,
+        ),
+        [b"1", xy, _, _, _, _, _, oid, path] => (*xy, vec![], *oid, false, *path),
+        [
+            b"u",
+            xy,
+            b"N...",
+            base,
+            ours,
+            theirs,
+            worktree,
+            _,
+            _,
+            _,
+            path,
+        ] => (
+            *xy,
+            vec![*base, *ours, *theirs, *worktree],
+            &b""[..],
+            false,
+            *path,
+        ),
+        [b"u", xy, _, _, _, _, _, _, _, _, path] => (*xy, vec![], &b""[..], false, *path),
+        _ => return Err(output_error()),
+    };
+    let [index, worktree] = xy else {
+        return Err(output_error());
+    };
+    Ok(Change {
+        path: std::str::from_utf8(path)
+            .ok()
+            .filter(|path| valid_path(path))
+            .map(str::to_owned),
+        index: *index as char,
+        worktree: *worktree as char,
+        conflict,
+        index_oid: std::str::from_utf8(oid)
+            .map_err(|_| output_error())?
+            .to_owned(),
+        index_executable,
+        regular: !modes.is_empty()
+            && modes
+                .iter()
+                .all(|mode| matches!(*mode, b"000000" | b"100644" | b"100755")),
+    })
+}
+
+fn nul_bytes(bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>, Error> {
+    if !bytes.is_empty() && !bytes.ends_with(b"\0") {
+        return Err(output_error());
+    }
+    Ok(bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty()))
+}
+
+fn nul_records(bytes: Vec<u8>) -> Result<Vec<String>, Error> {
+    if !bytes.is_empty() && !bytes.ends_with(b"\0") {
+        return Err(output_error());
+    }
+    Ok(String::from_utf8(bytes)
+        .map_err(|_| output_error())?
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
+fn valid_oid(id: &str) -> bool {
+    matches!(id.len(), 40 | 64)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn object_id(bytes: Vec<u8>) -> Result<String, Error> {
+    let mut id = String::from_utf8(bytes).map_err(|_| output_error())?;
+    if id.ends_with('\n') {
+        id.pop();
+    }
+    if !valid_oid(&id) {
+        return Err(output_error());
+    }
+    Ok(id)
+}
+
+fn valid_path(path: &str) -> bool {
+    // Keep these exclusions aligned with workspace path validation.
+    path.len() <= 4095
+        && !path.contains('\\')
+        && path.split('/').count() <= 32
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.starts_with(".pkm-tmp-")
+        })
+}
+
+fn check_path(path: &str) -> Result<(), Error> {
+    if !valid_path(path) {
+        return Err(bad_request("That Git path is invalid or unsupported."));
+    }
+    Ok(())
+}
+
+fn allowed_config(key: &str, value: &str) -> bool {
+    if value.contains(['\0', '\n', '\r']) {
+        return false;
+    }
+    match key {
+        "core.repositoryformatversion" => matches!(value, "0" | "1"),
+        "extensions.objectformat" => matches!(value, "sha1" | "sha256"),
+        "core.filemode" | "core.logallrefupdates" => matches!(value, "true" | "false"),
+        "core.bare" => value == "false",
+        "user.name" | "user.email" => !value.trim().is_empty(),
+        "remote.origin.url" => allowed_origin(value),
+        "remote.origin.fetch" => {
+            if value == "+refs/heads/*:refs/remotes/origin/*" {
+                return true;
+            }
+            let Some((source, dest)) = value
+                .strip_prefix("+refs/heads/")
+                .and_then(|refs| refs.split_once(':'))
+            else {
+                return false;
+            };
+            !source.contains('*') && dest.strip_prefix("refs/remotes/origin/") == Some(source)
+        }
+        _ if key.starts_with("branch.") && key.ends_with(".remote") => value == "origin",
+        _ if key.starts_with("branch.") && key.ends_with(".merge") => {
+            value.starts_with("refs/heads/")
+        }
+        _ => false,
+    }
+}
+
+fn allowed_origin(url: &str) -> bool {
+    if cfg!(test) && Path::new(url).is_absolute() && !url.contains("://") {
+        return true;
+    }
+    let Some(repo) = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+    else {
+        return false;
+    };
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    [owner, name].into_iter().all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    })
+}
+
+async fn exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(checkout_error()),
+    }
+}
+
+fn checked(output: Output, failure: &'static str) -> Result<Vec<u8>, Error> {
+    if output.truncated {
+        return Err(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Git output exceeded the workspace limit.".into(),
+        ));
+    }
+    if output.code != Some(0) {
+        return Err(conflict(failure));
+    }
+    Ok(output.bytes)
+}
+
+fn conflict(message: &'static str) -> Error {
+    Error(StatusCode::CONFLICT, message.into())
+}
+fn bad_request(message: &'static str) -> Error {
+    Error(StatusCode::BAD_REQUEST, message.into())
+}
+fn stale(message: &'static str) -> Error {
+    Error(StatusCode::PRECONDITION_FAILED, message.into())
+}
+fn checkout_error() -> Error {
+    conflict("Git needs an existing dedicated checkout owned by the application user.")
+}
+fn config_error() -> Error {
+    conflict("The dedicated Git configuration is unsupported. Inspect it in a maintenance session.")
+}
+fn output_error() -> Error {
+    conflict("Git returned entries that this workspace cannot review.")
+}
+fn unsupported_path() -> Error {
+    conflict(
+        "Git review is unavailable for symlinks, linked files, nested repositories, or special paths.",
+    )
+}
+
+#[cfg(test)]
+mod tests;

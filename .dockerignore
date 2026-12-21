@@ -1,0 +1,13 @@
+.git
+.local
+.env
+.env.*
+!.env.example
+**/node_modules
+**/dist
+frontend/public/fonts
+**/target
+**/playwright-report
+**/test-results
+data
+deploy/secrets

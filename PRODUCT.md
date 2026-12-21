@@ -1,0 +1,74 @@
+# Personal knowledge workspace
+
+One person writes technical documentation and diagrams from several browsers.
+Every device opens the same server-side files. The application is replaceable:
+the knowledge must still be usable from a terminal, Obsidian, VS Code or GitHub
+without the application, its database or a conversion step.
+
+## Starting point
+
+Connect an **existing populated private GitHub repository** by explicitly
+cloning it or opening a dedicated checkout. Application source lives elsewhere.
+Opening a repository must not rewrite, normalize, index into it, or add files.
+Preserve unfamiliar content. Websidian is disposable; there is no migration,
+import/export feature or dependency on its storage or credentials.
+
+## Everyday behavior
+
+- Sign in with username, password and authenticator. Remember this browser until
+  expiry or revocation. Manage credentials, recovery codes and sessions.
+- Start where the browser left off. Restore tabs, active path, expanded folders,
+  sidebar width, theme, view mode, scroll and diagram camera **on this device**.
+- Use a compact, keyboard-friendly workspace, not a dashboard. A collapsible
+  tree sits beside tabs and a toolbar with search, view modes and save status.
+  Keep Git visible but unobtrusive. Support light/dark themes and narrow screens.
+- Choose type, then enter a path. Markdown + `IT/Network/HTTP` creates missing
+  directories and `HTTP.md`, expands its parents and opens the file. Reuse
+  directories, never overwrite a collision. Hide recognized extensions in the
+  tree only; distinguish same-stem files by icon and accessible type name.
+- Create, rename, move and delete files and folders; confirm destructive
+  actions. Upload supported attachments. Preview common raster images and PDFs.
+- Write GitHub-flavored Markdown with syntax highlighting, formatting shortcuts,
+  tables, fenced code, tasks, headings, outline, relative links, wiki links,
+  backlinks, images and embedded diagrams. Offer Write, Split (synchronized
+  scrolling) and Preview. Edit `.mmd` and `.mermaid` sources with preview.
+- Edit native `.excalidraw` scenes embedded, fullscreen with explicit exit, or
+  in an independent bookmarkable window with just canvas, tools, identity and
+  save state. Closing the main window must not affect that editor.
+- Use Ctrl/Cmd+K for keyboard navigation by filename or text with context.
+- Save automatically to disk after 1–2 seconds idle, or immediately with
+  Ctrl/Cmd+S. Distinguish unsaved, saving, saved, failed, externally changed
+  and conflicted. Never replace a dirty buffer on refresh or stale save.
+- Review branch, changed/untracked/deleted files, diffs, conflicts and known
+  ahead/behind state. Select files, supply a message and commit. Fetch, pull
+  and push are separate deliberate actions. Report failures with next steps.
+
+**Saved means on the VPS, not on GitHub.** External agents work through GitHub
+only. Remote edits appear locally after manual pull. No continuous sync.
+
+## Scope limits
+
+No collaboration, presence, comments, chat, accounts beyond the owner, sharing,
+OAuth, built-in AI or MCP, encrypted vault format, remote storage adapters,
+native clients, dedicated search service or distributed infrastructure.
+No automatic commits, pushes or remote checks. Additional diagram formats and
+read-only sharing are not MVP requirements.
+
+## Acceptance walkthrough
+
+1. On a private test host, start the image with persistent storage, configure
+   an existing populated test remote, enroll the owner and TOTP, then sign in.
+   Verify an existing note and attachment open and the checkout is unchanged.
+2. Create `IT/Network/HTTP` in a fixture missing those parents, write Markdown,
+   wait for Saved and inspect ordinary bytes on disk. Verify no commit occurred.
+3. Create `IT/Network/TCP` as Excalidraw, draw in a separate window, close the
+   main window, save and reload. Verify scene, embedded images and camera.
+4. Open both on another device; verify independent workspace state. Race two
+   saves and retain both versions. Simulate a network failure and recover.
+5. Review and commit only selected changes. Push to the test remote. Change a
+   note from another checkout, manually pull and verify clean tabs update and
+   dirty edits survive. Demonstrate refusal of unsafe operations.
+6. Replace the container. Verify credentials, revocation, uncommitted changes
+   and Git history persist. Restore a backup separately before production use.
+
+See [architecture](ARCHITECTURE.md) and [delivery gates](ROADMAP.md).
