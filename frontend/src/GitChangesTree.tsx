@@ -1,5 +1,5 @@
 import { ChevronRight, Folder, FolderOpen } from "lucide-react";
-import { basename, displayName, FileIcon, fileLabel } from "./explorer/files";
+import { basename, displayName, FileIcon } from "./explorer/files";
 
 export type Change = {
   path: string | null;
@@ -13,9 +13,8 @@ type PathChange = Change & { path: string };
 type TreeProps = {
   changes: readonly Change[];
   busy: boolean;
-  getRowState: (change: PathChange) => { checked: boolean; selectionDisabled: boolean; active: boolean };
+  getRowState: (change: PathChange) => { checked: boolean; selectionDisabled: boolean };
   onSelect: (path: string, checked: boolean) => void;
-  onReview: (path: string) => void;
 };
 
 type Branch = {
@@ -83,18 +82,17 @@ export function GitChangesTree({ changes, ...controls }: TreeProps) {
       ))}
       {files.sort((a, b) => sortName.compare(basename(a.path), basename(b.path))).map(change => {
         const { path } = change;
-        const { checked, selectionDisabled, active } = controls.getRowState(change);
+        const { checked, selectionDisabled } = controls.getRowState(change);
         const label = changeLabel(change);
         return (
-          <li key={`file:${path}`} className="pkm-git-file-row">
-            <input type="checkbox" aria-label={`Include ${path}`} checked={checked}
-              disabled={controls.busy || selectionDisabled}
-              onChange={event => controls.onSelect(path, event.currentTarget.checked)} />
-            <button type="button" title={`Review ${path}`} aria-label={`${fileLabel(path)}, ${label}`}
-              aria-pressed={active} disabled={controls.busy} onClick={() => controls.onReview(path)}>
+          <li key={`file:${path}`}>
+            <label className="pkm-git-file-row" title={path}>
+              <input type="checkbox" aria-label={`Include ${path}`} checked={checked}
+                disabled={controls.busy || selectionDisabled}
+                onChange={event => controls.onSelect(path, event.currentTarget.checked)} />
               <FileIcon path={path} />
               <span>{displayName(path)}<small>{label}</small></span>
-            </button>
+            </label>
           </li>
         );
       })}

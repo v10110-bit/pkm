@@ -46,8 +46,8 @@ Right-click an item, or press and hold on touch, for **Rename** and
 path.
 Use the sidebar search icon or Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
 drawing to open its independent URL. In Git, browse the folder tree of
-changed files, open their diffs, then include reviewed files individually
-and enter a commit message. Push and fast-forward pull are manual actions.
+changed files, click any row or checkbox to select that file, and enter a
+commit message. Push and fast-forward pull are manual actions.
 Pull fetches before updating the branch. Resolve divergent
 history outside the running checkout. Do not edit the live checkout in
 another process.

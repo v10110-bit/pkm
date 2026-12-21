@@ -230,7 +230,7 @@ flowchart LR
   NUL-delimited paths. Bound binary previews. Selection stays in the browser
   until commit. Recheck HEAD, selected file revisions and deletions under
   lock. Require a clean index initially; stage only selected literal files,
-  verify the exact staged set and reviewed contents, then commit. Include
+   verify the exact staged set and the snapshot taken at selection, then commit. Include
   both sides of renames. On failure expose staged state and allow explicit
   review/retry; never reset unrelated work.
 - Fetch updates remote knowledge only. Pull requires clean working tree,

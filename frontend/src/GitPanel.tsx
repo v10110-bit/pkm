@@ -14,13 +14,7 @@ type Status = {
   changes: Change[];
 };
 
-type Review = {
-  head: string | null;
-  revision: string | null;
-  staged: string;
-  unstaged: string;
-  truncated: boolean;
-};
+type Snapshot = { head: string | null; revision: string };
 
 type Action = "commit" | "pull" | "push";
 
@@ -73,26 +67,37 @@ function useGitStatus() {
 
 export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promise<void>; onChange: () => void }) {
   const { status, error: statusError, refresh } = useGitStatus();
-  const [tokens, setTokens] = useState(new Map<string, { head: string | null; revision: string }>());
-  const [selected, setSelected] = useState(new Set<string>());
-  const [preview, setPreview] = useState<{ path: string; review: Review | null }>();
+  const [selected, setSelected] = useState(new Map<string, Snapshot | null>());
   const [commitMessage, setCommitMessage] = useState("");
   const [busy, setBusy] = useState<Action>();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const diffRequest = useRef<AbortController | null>(null);
+  const requests = useRef(new Map<string, AbortController>());
   const running = useRef(false);
   const stagedCount = status?.changes.filter(staged).length ?? 0;
   const hasConflicts = status?.changes.some(change => change.conflict);
   const branchesReady = !!status?.branch && !status.operation && !hasConflicts && !statusError;
 
-  useEffect(() => () => diffRequest.current?.abort(), []);
+  useEffect(() => {
+    const active = requests.current;
+    return () => active.forEach(controller => controller.abort());
+  }, []);
 
-  function clearReview() {
-    diffRequest.current?.abort();
-    setPreview(undefined);
-    setTokens(new Map());
-    setSelected(new Set());
+  useEffect(() => {
+    if (!status) return;
+    const paths = new Set(status.changes.map(change => change.path));
+    setSelected(previous => {
+      const current = new Map([...previous].filter(([path, snapshot]) =>
+        paths.has(path) && (!snapshot || snapshot.head === status.head)
+      ));
+      return current.size === previous.size ? previous : current;
+    });
+  }, [status]);
+
+  function clearSelection() {
+    requests.current.forEach(controller => controller.abort());
+    requests.current.clear();
+    setSelected(new Map());
   }
 
   function canSelect(change: Change) {
@@ -102,38 +107,42 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
 
   const selections = status?.changes.flatMap(change => {
     if (change.path === null || !selected.has(change.path) || !canSelect(change)) return [];
-    const token = tokens.get(change.path);
+    const token = selected.get(change.path);
     return token?.head === status.head ? [{ path: change.path, revision: token.revision }] : [];
   }) ?? [];
   const messageBytes = new TextEncoder().encode(commitMessage.trim()).length;
-  const canCommit = selections.length > 0 && selections.length <= 64 &&
+  const canCommit = selections.length > 0 && selections.length === selected.size && selections.length <= 64 &&
     (stagedCount === 0 || selections.length === stagedCount) && messageBytes > 0 && messageBytes <= 4096;
 
-  async function showDiff(path: string) {
-    diffRequest.current?.abort();
+  async function select(path: string, checked: boolean) {
+    requests.current.get(path)?.abort();
+    setSelected(previous => {
+      const next = new Map(previous);
+      if (checked) next.set(path, null);
+      else next.delete(path);
+      return next;
+    });
+    if (!checked) return;
     const controller = new AbortController();
-    diffRequest.current = controller;
-    setPreview({ path, review: null });
+    requests.current.set(path, controller);
     setError("");
     try {
-      const review = await request<Review>(`diff?path=${encodeURIComponent(path)}`, { signal: controller.signal });
+      const query = new URLSearchParams({ path, snapshot_only: "true" });
+      const snapshot = await request<{ head: string | null; revision: string | null }>(`diff?${query}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      setPreview({ path, review });
-      setTokens(previous => {
-        const next = new Map(previous);
-        if (review.revision) next.set(path, { head: review.head, revision: review.revision });
-        else next.delete(path);
-        return next;
-      });
+      if (!snapshot.revision || snapshot.head !== status?.head) throw new Error("The file changed. Select it again.");
+      const token = { head: snapshot.head, revision: snapshot.revision };
+      setSelected(previous => previous.has(path) ? new Map(previous).set(path, token) : previous);
     } catch (error) {
       if (controller.signal.aborted) return;
-      setPreview(undefined);
-      setTokens(previous => {
+      setSelected(previous => {
         const next = new Map(previous);
         next.delete(path);
         return next;
       });
-      setError(message(error));
+      setError(`${path}: ${message(error)}`);
+    } finally {
+      if (requests.current.get(path) === controller) requests.current.delete(path);
     }
   }
 
@@ -168,7 +177,7 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
       setError(message(error));
     } finally {
       if (sent && changesCheckout) {
-        clearReview();
+        clearSelection();
         onChange();
       } else if (sent) {
         changed();
@@ -204,43 +213,18 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
           <textarea id="pkm-commit-message" rows={3} value={commitMessage} disabled={!!busy}
             onChange={event => setCommitMessage(event.target.value)} />
           {messageBytes > 4096 && <p className="pkm-git-error">Use a message of at most 4096 bytes.</p>}
-          {selections.length > 64 && <p className="pkm-git-error">Select at most 64 paths per commit.</p>}
+          {selected.size > 64 && <p className="pkm-git-error">Select at most 64 paths per commit.</p>}
         </form>}
         {status.operation && <p className="pkm-git-error">{status.operation} in progress. Resolve it in a maintenance session.</p>}
         {hasConflicts && <p className="pkm-git-error">Resolve Git conflicts in a maintenance session before continuing.</p>}
         {!status.changes.length ? <p className="pkm-git-note">Working tree clean.</p> : <>
           {stagedCount > 0 && <p className="pkm-git-note">
-            The index already has staged changes. To commit it, review and select every staged path. Resolve any further edits to staged paths in a maintenance session.
+            Select every staged file to commit the index. Resolve further edits to staged files in a maintenance session.
           </p>}
-          <GitChangesTree changes={status.changes} busy={!!busy} onReview={showDiff}
-            getRowState={change => {
-              const eligible = tokens.get(change.path)?.head === status.head && canSelect(change);
-              return {
-                checked: eligible && selected.has(change.path),
-                selectionDisabled: !eligible,
-                active: preview?.path === change.path,
-              };
-            }}
-            onSelect={(path, checked) => setSelected(previous => {
-              const next = new Set(previous);
-              if (checked) next.add(path);
-              else next.delete(path);
-              return next;
-            })} />
+          <GitChangesTree changes={status.changes} busy={!!busy}
+            getRowState={change => ({ checked: selected.has(change.path), selectionDisabled: !canSelect(change) })}
+            onSelect={select} />
         </>}
-        {preview && <section className="pkm-git-diff" aria-label={`Diff for ${preview.path}`}>
-          <div className="pkm-git-heading">
-            <strong>{preview.path}</strong>
-            <button type="button" onClick={() => { diffRequest.current?.abort(); setPreview(undefined); }}>Close</button>
-          </div>
-          {!preview.review ? <p role="status">Loading diff…</p> : preview.review.head !== status.head ?
-            <p className="pkm-git-note">HEAD changed. Open this diff again.</p> : <>
-              {preview.review.truncated && <p className="pkm-git-note">Diff exceeds the preview limit; only the beginning is shown.</p>}
-              {!!preview.review.staged && <><h4>Staged</h4><pre>{preview.review.staged}</pre></>}
-              {!!preview.review.unstaged && <><h4>Working tree</h4><pre>{preview.review.unstaged}</pre></>}
-              {!preview.review.staged && !preview.review.unstaged && <p className="pkm-git-note">No textual diff available.</p>}
-            </>}
-        </section>}
       </>}
       {busy && <p role="status">{({ commit: "Committing…", pull: "Pulling…", push: "Pushing…" })[busy]}</p>}
       {error && <p role="alert" className="pkm-git-error">{error}</p>}

@@ -83,11 +83,13 @@ async fn status(State(app): State<App>) -> Result<Json<Status>, Error> {
 #[derive(Deserialize)]
 struct DiffQuery {
     path: String,
+    #[serde(default)]
+    snapshot_only: bool,
 }
 
 async fn diff(State(app): State<App>, Query(query): Query<DiffQuery>) -> Result<Json<Diff>, Error> {
-    locked(app.root, app.lock, true, |repo| async move {
-        repo.diff(&query.path).await
+    locked(app.root, app.lock, true, move |repo| async move {
+        repo.diff(&query.path, query.snapshot_only).await
     })
     .await
 }
@@ -459,7 +461,7 @@ impl Repo {
         Ok(())
     }
 
-    async fn diff(&self, path: &str) -> Result<Diff, Error> {
+    async fn diff(&self, path: &str, snapshot_only: bool) -> Result<Diff, Error> {
         check_path(path)?;
         let head = self.head().await?;
         let changes = self.changes().await?;
@@ -479,12 +481,12 @@ impl Repo {
         let mut staged = String::new();
         let mut unstaged = String::new();
         let mut truncated = false;
-        if change.index != '.' && change.index != '?' && !change.conflict {
+        if !snapshot_only && change.index != '.' && change.index != '?' && !change.conflict {
             let output = self.patch(["--cached", "--", path], 0).await?;
             staged = String::from_utf8_lossy(&output.bytes).into_owned();
             truncated = output.truncated;
         }
-        if change.worktree != '.' {
+        if !snapshot_only && change.worktree != '.' {
             let output = if change.index == '?' {
                 self.patch(["--no-index", "--", "/dev/null", &format!("./{path}")], 1)
                     .await?
@@ -628,7 +630,7 @@ impl Repo {
             return Err(bad_request("Enter a commit message of 1–4096 bytes."));
         }
         if input.selections.is_empty() || input.selections.len() > MAX_SELECTION {
-            return Err(bad_request("Select between 1 and 64 reviewed paths."));
+            return Err(bad_request("Select between 1 and 64 paths."));
         }
         let mut paths = BTreeSet::new();
         for selection in &input.selections {
@@ -666,7 +668,7 @@ impl Repo {
                 .iter()
                 .find(|change| change.path.as_ref() == Some(path))
                 .ok_or_else(|| {
-                    stale("A selected path is no longer changed. Refresh and review it again.")
+                    stale("A selected path is no longer changed. Select the files again.")
                 })?;
             if !change.regular || (input.retry_staged && change.worktree != '.') {
                 return Err(conflict(
@@ -677,7 +679,7 @@ impl Repo {
             let review = self.review(path, change, metadata.as_ref()).await?;
             if review.revision != selection.revision {
                 return Err(stale(
-                    "A selected file changed since review. Refresh and review it again.",
+                    "A file changed after it was selected. Select the files again.",
                 ));
             }
             expected.insert(

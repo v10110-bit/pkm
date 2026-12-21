@@ -44,7 +44,7 @@ import/export feature or dependency on its storage or credentials.
 - Save automatically to disk after 1–2 seconds idle, or immediately with
   Ctrl/Cmd+S. Distinguish unsaved, saving, saved, failed, externally changed
   and conflicted. Never replace a dirty buffer on refresh or stale save.
-- Review changed/untracked/deleted files, diffs, conflicts and known
+- Browse changed/untracked/deleted files, conflicts and known
   ahead/behind state. Select files, supply a message and commit. Pull
   and push are deliberate actions. Report failures with next steps.
 

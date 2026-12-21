@@ -80,7 +80,8 @@ fn identity(path: &Path) {
 async fn selection(repo: &Repo, paths: &[&str]) -> Commit {
     let mut selections = Vec::new();
     for path in paths {
-        let diff = repo.diff(path).await.unwrap();
+        let diff = repo.diff(path, true).await.unwrap();
+        assert!(diff.staged.is_empty() && diff.unstaged.is_empty());
         selections.push(Selection {
             path: (*path).to_owned(),
             revision: diff.revision.unwrap(),
@@ -108,7 +109,7 @@ async fn unborn_branch_reviews_and_commits_only_the_selection() {
     assert_eq!(before.head, None);
     assert_eq!(before.changes.len(), 2);
     assert!(
-        repo.diff("Draft.md")
+        repo.diff("Draft.md", false)
             .await
             .unwrap()
             .unstaged
@@ -137,9 +138,9 @@ async fn selected_commit_move_and_odd_path_leave_other_drafts() {
     .unwrap();
     stdfs::rename(fixture.local.join("old.md"), fixture.local.join("new.md")).unwrap();
     let initial_remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
-    let reviewed = repo.diff(odd).await.unwrap();
+    let reviewed = repo.diff(odd, false).await.unwrap();
     assert!(reviewed.unstaged.contains("+selected text"));
-    let reviewed = repo.diff("old.md").await.unwrap();
+    let reviewed = repo.diff("old.md", false).await.unwrap();
     assert!(reviewed.unstaged.contains("-rename me"));
     repo.commit(selection(&repo, &[odd, "old.md", "new.md"]).await)
         .await
@@ -203,7 +204,7 @@ async fn reviewed_bytes_and_head_are_rechecked_and_staged_retry_is_explicit() {
     let mut retry = selection(&repo, &["note.md"]).await;
     retry.retry_staged = true;
     assert!(
-        repo.diff("note.md")
+        repo.diff("note.md", false)
             .await
             .unwrap()
             .staged
@@ -286,7 +287,7 @@ async fn divergent_history_and_non_fast_forward_push_are_refused() {
     let status = repo.status().await.unwrap();
     assert_eq!(status.operation, Some("Merge"));
     assert!(status.changes.iter().any(|change| change.conflict));
-    let review = repo.diff("note.md").await.unwrap();
+    let review = repo.diff("note.md", false).await.unwrap();
     assert!(review.revision.is_none());
     assert!(review.unstaged.contains("<<<<<<<"));
     assert!(repo.pull().await.unwrap_err().1.contains("unfinished"));
@@ -324,15 +325,15 @@ async fn diff_refuses_links_and_git_config_includes() {
     symlink(&outside, fixture.local.join("symlink.md")).unwrap();
     stdfs::hard_link(&outside, fixture.local.join("hardlink.md")).unwrap();
     assert!(matches!(
-        repo.diff("symlink.md").await,
+        repo.diff("symlink.md", false).await,
         Err(Error(StatusCode::CONFLICT, _))
     ));
     assert!(matches!(
-        repo.diff("hardlink.md").await,
+        repo.diff("hardlink.md", false).await,
         Err(Error(StatusCode::CONFLICT, _))
     ));
     assert!(matches!(
-        repo.diff("../other/note.md").await,
+        repo.diff("../other/note.md", false).await,
         Err(Error(StatusCode::BAD_REQUEST, _))
     ));
     git(
