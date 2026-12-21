@@ -764,9 +764,9 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
       }}>
       {header(<button type="button" aria-label="New" title="New file or folder" disabled={actionsDisabled}
         onClick={() => setAction({ kind: 'create', directory })}><Plus size={17} aria-hidden /></button>)}
+      {navigation}
       {transfer && <div className="pkm-explorer-move-status" role="status">{transfer === 'move' ? 'Moving item…' : 'Adding files…'}</div>}
       {transferError && <div className="pkm-explorer-error pkm-explorer-move-status" role="alert">{transferError}</div>}
-      {navigation}
       {alternatePanel ?? <DragDropProvider
         sensors={explorerSensors}
         plugins={(defaults) => [...defaults.filter((plugin) => plugin !== Feedback), explorerFeedback]}

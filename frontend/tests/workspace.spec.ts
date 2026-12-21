@@ -61,6 +61,17 @@ async function create(page: Page, path: string, type: string) {
   await expect(page.locator(".vault-line>span")).toContainText(path);
 }
 
+async function expectAlignedDividers(page: Page) {
+  const [sidebarHeader, mainHeader, sidebarTabs, documentToolbar] = await page.evaluate(() =>
+    [".vault-brand",".vault-tabs",".vault-switch",".vault-line"]
+      .map(selector => document.querySelector(selector)?.getBoundingClientRect().bottom)
+  );
+  expect(sidebarHeader).toBeDefined();
+  expect(sidebarHeader).toBe(mainHeader);
+  expect(sidebarTabs).toBeDefined();
+  expect(sidebarTabs).toBe(documentToolbar);
+}
+
 test("owner, nested notes, conflict recovery, separate diagram and restart",async ({page,context})=>{
   test.setTimeout(90000);
   await start({initial:true});
@@ -93,6 +104,7 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   expect((await page.request.put(url,{data:"no origin"})).status()).toBe(403);
   expect((await page.request.get(origin+"/api/file?path=.git/config")).ok()).toBe(false);
   await create(page,"IT/Network/HTTP","Markdown");
+  await expectAlignedDividers(page);
   const editor = page.locator(".cm-content");
   await editor.click();
   await page.keyboard.insertText("# HTTP\nA short note");
@@ -387,6 +399,7 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
 
     await page.getByTitle("Open sidebar",{exact:true}).tap();
     const item = page.getByRole("tree").getByTitle("Existing.md",{exact:true});
+    await expectAlignedDividers(page);
     await item.evaluate(element => {
       const {x,y,width,height} = element.getBoundingClientRect();
       element.dispatchEvent(new PointerEvent("pointerdown",{
