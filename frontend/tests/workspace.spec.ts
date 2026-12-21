@@ -438,6 +438,12 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
     await page.getByTitle("Fullscreen",{exact:true}).tap();
     await page.getByTitle("Exit fullscreen",{exact:true}).tap();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    const newWindow = phone.waitForEvent("page");
+    await page.getByTitle("Open diagram in separate window",{exact:true}).tap();
+    const drawing = await newWindow;
+    await expect(drawing.getByRole("button",{name:"Pull changes",exact:true})).toBeEnabled();
+    await expect(drawing.getByRole("button",{name:"Publish drawing",exact:true})).toBeEnabled();
+    expect(await drawing.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   } finally {
     await phone.close();
   }
@@ -501,4 +507,57 @@ test("dropping OS files onto a nested folder imports editable documents without 
   await expect(page.locator(".cm-content")).toContainText("Imported note");
   await tree.getByTitle("Projects/Inbox/Sketch.excalidraw",{exact:true}).click();
   await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
+});
+
+test("the dedicated drawing window saves before publish, retries push and reloads after pull", async ({page}) => {
+  const scene = JSON.stringify({type:"excalidraw",version:2,elements:[],appState:{},files:{}});
+  const path = "Roundtrip.excalidraw";
+  const url = `${origin}/api/file?path=${path}`;
+  const file = join(root,path);
+  writeFileSync(file,scene);
+  await start({noAuth:true});
+  await page.goto(`${origin}/diagram?path=${path}`);
+  await expect(page.locator("canvas.interactive")).toBeVisible();
+  await page.getByRole("button",{name:"Publish drawing",exact:true}).click();
+  await expect(page.getByRole("alert")).toContainText(/origin|upstream|history/i);
+
+  let published = 0;
+  let pulled = 0;
+  await page.route("**/api/git/publish-drawing",async route => {
+    const body = JSON.parse(route.request().postData() ?? "{}");
+    const saved = await page.request.get(url);
+    expect(body).toEqual({path,revision:saved.headers().etag});
+    expect(JSON.parse(readFileSync(file,"utf8")).elements.length).toBeGreaterThan(0);
+    await route.fulfill({json:++published === 1 ? {outcome:"push_pending",message:"Remote unavailable."}
+      : {outcome:"published"}});
+  });
+  await page.route("**/api/git/pull",async route => {
+    pulled++;
+    const saved = await page.request.get(url);
+    const updated = await page.request.put(url,{
+      headers:{"X-PKM":"1",Origin:origin,"If-Match":saved.headers().etag},data:scene,
+    });
+    expect(updated.ok()).toBe(true);
+    await route.fulfill({json:{}});
+  });
+  await page.locator('label:has([data-testid="toolbar-rectangle"])').click();
+  await page.mouse.move(350,290);
+  await page.mouse.down();
+  await page.mouse.move(540,430,{steps:10});
+  await page.mouse.up();
+
+  const pull = page.getByRole("button",{name:"Pull changes",exact:true});
+  await pull.click();
+  await expect(page.getByRole("alert")).toContainText("your edits were kept");
+  expect(pulled).toBe(0);
+  await page.getByRole("button",{name:"Publish drawing",exact:true}).click();
+  await expect(page.getByRole("alert")).toContainText("Committed locally; push not confirmed");
+  await page.getByRole("button",{name:"Retry push",exact:true}).click();
+  await expect(page.getByText("Drawing published.",{exact:true})).toBeVisible();
+  expect(published).toBe(2);
+  await pull.click();
+  await expect(page.getByText("Drawing updated from the repository.",{exact:true})).toBeVisible();
+  await expect(page.locator("canvas.interactive")).toBeVisible();
+  expect(pulled).toBe(1);
+  expect(readFileSync(file,"utf8")).toBe(scene);
 });

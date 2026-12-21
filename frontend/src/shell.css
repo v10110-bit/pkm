@@ -61,6 +61,13 @@ button:disabled { cursor: default }
 .vault-line>span { flex:1; direction:rtl; text-align:left; unicode-bidi:plaintext }
 .vault-line .vault-status { font-size:12px; gap:4px }
 .vault-status svg { color:#279775 }
+.vault-line .vault-sync-action { gap:4px }
+.vault-line .vault-sync-action:disabled { opacity:.55 }
+.vault-sync-feedback {
+  flex:none; padding:5px 12px; border-bottom:1px solid var(--border);
+  font-size:12px; color:var(--muted); overflow-wrap:anywhere
+}
+.vault-sync-feedback[data-warning=true] { color:var(--warning) }
 .vault-empty { flex:1; justify-content:center; align-items:center; text-align:center; padding:20px }
 .vault-empty h1 { margin:14px 0 4px; font-size:19px; font-weight:600; letter-spacing:-.4px }
 .vault-empty p { font-size:14px; color:var(--muted); margin:0 0 18px }

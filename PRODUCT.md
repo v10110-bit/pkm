@@ -39,7 +39,9 @@ import/export feature or dependency on its storage or credentials.
   scrolling) and Preview. Edit `.mmd` and `.mermaid` sources with preview.
 - Edit native `.excalidraw` scenes embedded, fullscreen with explicit exit, or
   in an independent bookmarkable window with just canvas, tools, identity and
-  save state. Closing the main window must not affect that editor.
+  save state. The independent window can publish only the current drawing
+  and pull from the tracked branch without leaving the canvas. Closing the
+  main window must not affect that editor.
 - Use Ctrl/Cmd+K for keyboard navigation by filename or text with context.
 - Save automatically to disk after 1–2 seconds idle, or immediately with
   Ctrl/Cmd+S. Distinguish unsaved, saving, saved, failed, externally changed

@@ -98,7 +98,7 @@ static directory.
 | Setup/auth | GET status; in owner mode, POST begin/confirm setup, login/challenge, logout, credential changes; list and revoke sessions |
 | Workspace | GET directory children, file bytes + strong revision, conditional refresh; POST typed create, upload, move, delete; PUT existing bytes with `If-Match` |
 | Discovery | GET bounded file matches, plain-text context and backlink candidates; resolve links relative to source inside root |
-| Git | GET local status and bounded diff; POST explicitly configured clone, commit selection, fetch, pull, push |
+| Git | GET local status and bounded diff; POST commit selection, fetch, pull, push, or publish the current drawing |
 
 Use stable error codes and safe messages with request IDs. Distinguish
 unauthenticated, missing, collision/busy (409), stale (412), too large (413),
@@ -238,6 +238,10 @@ flowchart LR
   against checkout collisions too. Refuse divergence with actionable
   guidance; resolve in a separate clone or controlled maintenance session.
   Push normally, never force. No automatic stash, clean, reset or rebase.
+- Dedicated drawing publish uses the saved drawing revision and holds the
+  same workspace lock across fetch, selective commit and push. It must not
+  send unrelated local commits. Pull uses the regular clean-checkout,
+  fast-forward-only operation and refreshes the open drawing on success.
 - Search filenames from bounded traversal and text via cancellable ripgrep
   over allowed text types, literal query by default. No symlink following,
   `.git`, unbounded output or shell interpolation. Validate backlink

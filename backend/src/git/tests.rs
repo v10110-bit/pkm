@@ -264,6 +264,186 @@ async fn fetch_only_updates_tracking_and_pull_preserves_local_work() {
     assert_eq!(repo.status().await.unwrap().behind, Some(0));
 }
 
+const DRAWING: &str = "diagrams/[test].excalidraw";
+
+fn save_drawing(fixture: &Fixture, title: &str) -> DrawingRevision {
+    let path = fixture.local.join(DRAWING);
+    stdfs::create_dir_all(path.parent().unwrap()).unwrap();
+    let scene = serde_json::json!({
+        "type": "excalidraw",
+        "version": 2,
+        "elements": [],
+        "appState": { "name": title },
+        "files": {},
+    });
+    let bytes = serde_json::to_vec(&scene).unwrap();
+    stdfs::write(path, &bytes).unwrap();
+    DrawingRevision {
+        path: DRAWING.to_owned(),
+        revision: format!("\"{:x}\"", Sha256::digest(&bytes)),
+    }
+}
+
+#[tokio::test]
+async fn publish_only_commits_the_exact_saved_drawing() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let original_remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    stdfs::write(fixture.local.join("note.md"), "unrelated draft\n").unwrap();
+    let old = save_drawing(&fixture, "Old");
+    let edited = save_drawing(&fixture, "Edited");
+    assert_eq!(
+        repo.publish_drawing(old).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), original_remote);
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), original_remote);
+    assert!(repo.staged().await.unwrap().is_empty());
+
+    git(&fixture.local, &["add", "--", "note.md"]);
+    assert!(
+        repo.publish_drawing(edited)
+            .await
+            .unwrap_err()
+            .1
+            .contains("staged changes")
+    );
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), original_remote);
+    assert_eq!(
+        repo.staged().await.unwrap().keys().collect::<Vec<_>>(),
+        ["note.md"]
+    );
+    git(&fixture.local, &["restore", "--staged", "--", "note.md"]);
+
+    assert_eq!(
+        repo.publish_drawing(save_drawing(&fixture, "Edited"))
+            .await
+            .unwrap(),
+        PublishDrawing::Published
+    );
+    let pushed = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    assert_eq!(pushed, git(&fixture.local, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        git(&fixture.bare, &["diff", "--name-only", "HEAD^", "HEAD"]),
+        format!("{DRAWING}\n")
+    );
+    assert_eq!(
+        git(&fixture.bare, &["show", &format!("HEAD:{DRAWING}")]),
+        stdfs::read_to_string(fixture.local.join(DRAWING)).unwrap()
+    );
+    assert_eq!(git(&fixture.bare, &["show", "HEAD:note.md"]), "base\n");
+    assert_eq!(
+        stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
+        "unrelated draft\n"
+    );
+    assert_eq!(
+        repo.publish_drawing(save_drawing(&fixture, "Edited"))
+            .await
+            .unwrap(),
+        PublishDrawing::UpToDate
+    );
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), pushed);
+}
+
+#[tokio::test]
+async fn publish_refuses_pending_unrelated_commits() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    // A one-commit lead touching this drawing and another path is not a retry.
+    let input = save_drawing(&fixture, "Pending");
+    stdfs::write(fixture.local.join("note.md"), "unrelated change\n").unwrap();
+    repo.commit(selection(&repo, &[DRAWING, "note.md"]).await)
+        .await
+        .unwrap();
+    let local = repo.head().await.unwrap();
+    let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        repo.publish_drawing(input).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(repo.head().await.unwrap(), local);
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+}
+
+#[tokio::test]
+async fn publish_fetches_and_refuses_remote_ahead_before_committing() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let local = repo.head().await.unwrap();
+    stdfs::write(fixture.other.join("note.md"), "remote edit\n").unwrap();
+    git(&fixture.other, &["commit", "-am", "Remote edit"]);
+    git(&fixture.other, &["push"]);
+    assert_eq!(repo.status().await.unwrap().behind, Some(0));
+    assert_eq!(
+        repo.publish_drawing(save_drawing(&fixture, "Draft"))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(repo.status().await.unwrap().behind, Some(1));
+    assert_eq!(repo.head().await.unwrap(), local);
+    assert!(repo.staged().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn publish_retries_a_rejected_drawing_commit_without_a_duplicate() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.bare,
+        &["config", "receive.hideRefs", "refs/heads/main"],
+    );
+    assert!(matches!(
+        repo.publish_drawing(save_drawing(&fixture, "Pending"))
+            .await
+            .unwrap(),
+        PublishDrawing::PushPending { message } if message.contains("Push was not confirmed")
+    ));
+    let pending = git(&fixture.local, &["rev-parse", "HEAD"]);
+    assert_ne!(pending, remote);
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+    git(&fixture.bare, &["config", "--unset", "receive.hideRefs"]);
+
+    assert_eq!(
+        repo.publish_drawing(save_drawing(&fixture, "Newer"))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+    assert_eq!(
+        repo.publish_drawing(save_drawing(&fixture, "Pending"))
+            .await
+            .unwrap(),
+        PublishDrawing::Published
+    );
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), pending);
+    assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), pending);
+}
+
+#[tokio::test]
+async fn publish_refuses_non_drawings_and_linked_drawings() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let mut input = save_drawing(&fixture, "Draft");
+    input.path = "note.md".to_string();
+    assert_eq!(
+        repo.publish_drawing(input).await.unwrap_err().0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    let mut input = save_drawing(&fixture, "Draft");
+    input.path = "linked.excalidraw".to_string();
+    symlink(fixture.local.join(DRAWING), fixture.local.join(&input.path)).unwrap();
+    assert_eq!(
+        repo.publish_drawing(input).await.unwrap_err().0,
+        StatusCode::FORBIDDEN
+    );
+}
+
 #[tokio::test]
 async fn divergent_history_and_non_fast_forward_push_are_refused() {
     let fixture = Fixture::new();

@@ -1,12 +1,13 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Check, CircleUserRound, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
+  ArrowDown, ArrowUp, Check, CircleUserRound, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
   Moon, PanelLeft, Search, Sun, X,
 } from "lucide-react";
 import { Account, AuthGate } from "./Auth";
 import { Explorer, FileIcon, QuickSearch } from "./Explorer";
 import { GitPanel } from "./GitPanel";
+import { useDrawingSync } from "./drawingSync";
 import { changed, DocumentBuffer, editable, fileUrl, isDrawing, problem, readPref, remember } from "./documents";
 import "./shell.css";
 
@@ -131,6 +132,8 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
   const doc = buffer(path);
   useSyncExternalStore(doc.subscribe,doc.snapshot);
   const drawing = isDrawing(path);
+  const sync = useDrawingSync(doc);
+  const drawingWindow = drawing && dedicated;
   const minimal = full || dedicated;
   const refresh = useCallback(()=>{
     setEpoch(n=>n+1);
@@ -234,6 +237,18 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
         {editable(path) && <button className="vault-status" onClick={doc.autosave} title="Save (Ctrl or Cmd + S)">
           {doc.status==="Saved" && <Check size={14}/>} {doc.status}
         </button>}
+        {drawingWindow && <>
+          <button type="button" className="vault-sync-action" aria-label="Pull changes" title="Pull changes from the tracked branch"
+            disabled={!doc.revision || !!sync.busy} onClick={()=>void sync.run("pull")}>
+            <ArrowDown aria-hidden="true"/><span>Pull</span>
+          </button>
+          <button type="button" className="vault-sync-action"
+            aria-label={sync.pushPending ? "Retry push" : "Publish drawing"}
+            title={sync.pushPending ? "Retry pushing the existing drawing commit" : "Commit this drawing and push to the tracked branch"}
+            disabled={!doc.revision || !!sync.busy} onClick={()=>void sync.run("publish")}>
+            <ArrowUp aria-hidden="true"/><span>{sync.pushPending ? "Retry push" : "Publish"}</span>
+          </button>
+        </>}
         {drawing && !dedicated && <>
           <button title={full?"Exit fullscreen":"Fullscreen"} onClick={()=>setFull(!full)}>{full?<Minimize/>:<Maximize/>}</button>
           <button title="Open diagram in separate window" onClick={()=>{
@@ -242,6 +257,10 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
             else void doc.flush().then(()=>window.open(target,"_blank","noopener")).catch(e=>setNotice(String(e)));
           }}><ExternalLink/></button>
         </>}
+      </div>}
+      {drawingWindow && (sync.busy || sync.feedback) && <div className="vault-sync-feedback"
+        role={sync.feedback?.warning ? "alert" : "status"} data-warning={sync.feedback?.warning || undefined}>
+        {sync.busy ? (sync.busy === "pull" ? "Pulling changes…" : "Publishing drawing…") : sync.feedback?.text}
       </div>}
       {notice && <div className="vault-error">{notice}<button onClick={()=>setNotice("")}>Dismiss</button></div>}
       {doc.error && <Errors key={path} doc={doc} reload={()=>setEpoch(n=>n+1)}/>}

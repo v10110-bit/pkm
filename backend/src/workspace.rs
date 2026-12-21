@@ -209,6 +209,27 @@ fn require_revision(value: Option<&str>) -> Result<&str> {
     value.ok_or_else(|| error(StatusCode::PRECONDITION_REQUIRED, "File revision required"))
 }
 
+// The caller holds the workspace mutation guard and runs this off the async worker.
+pub(crate) fn check_drawing_revision(root: &Path, path: &str, expected: &str) -> Result<()> {
+    validate(path, false)?;
+    let ext = extension(path);
+    if ext != "excalidraw" {
+        return Err(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Only Excalidraw drawings can be published here",
+        ));
+    }
+    let entry = Workspace::open(root)?.get(path).map_err(stale_if_missing)?;
+    if entry.dir {
+        return Err(stale());
+    }
+    let bytes = entry.bytes()?;
+    if revision(&bytes) != expected {
+        return Err(stale());
+    }
+    validate_edit(&ext, &bytes)
+}
+
 fn fd_path(fd: &impl AsRawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }

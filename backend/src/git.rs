@@ -37,6 +37,10 @@ pub fn routes() -> Router<App> {
             "/git/commit",
             post(commit).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/git/publish-drawing",
+            post(publish_drawing).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/git/fetch", post(fetch))
         .route("/git/pull", post(pull))
         .route("/git/push", post(push))
@@ -98,6 +102,16 @@ async fn commit(State(app): State<App>, Json(input): Json<Commit>) -> Result<Jso
     locked(app.root, app.lock, false, |repo| async move {
         repo.commit(input).await?;
         repo.status().await
+    })
+    .await
+}
+
+async fn publish_drawing(
+    State(app): State<App>,
+    Json(input): Json<DrawingRevision>,
+) -> Result<Json<PublishDrawing>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.publish_drawing(input).await
     })
     .await
 }
@@ -211,6 +225,20 @@ struct Commit {
 struct Selection {
     path: String,
     revision: String,
+}
+
+#[derive(Deserialize)]
+struct DrawingRevision {
+    path: String,
+    revision: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum PublishDrawing {
+    Published,
+    UpToDate,
+    PushPending { message: String },
 }
 
 struct Review {
@@ -588,18 +616,7 @@ impl Repo {
                 }
                 digest.update(&bytes[..count]);
             }
-            let normalized = object_id(
-                self.local(
-                    [
-                        "hash-object",
-                        &format!("--path={path}"),
-                        "--",
-                        &format!("./{path}"),
-                    ],
-                    "Could not read the Git-formatted file contents.",
-                )
-                .await?,
-            )?;
+            let normalized = self.hash_file(path).await?;
             digest.update(normalized.as_bytes());
             let executable = if self
                 .config
@@ -622,6 +639,21 @@ impl Repo {
             revision: format!("{:x}", digest.finalize()),
             file,
         })
+    }
+
+    async fn hash_file(&self, path: &str) -> Result<String, Error> {
+        object_id(
+            self.local(
+                [
+                    "hash-object",
+                    &format!("--path={path}"),
+                    "--",
+                    &format!("./{path}"),
+                ],
+                "Could not read the Git-formatted file contents.",
+            )
+            .await?,
+        )
     }
 
     async fn commit(&self, input: Commit) -> Result<(), Error> {
@@ -691,14 +723,27 @@ impl Repo {
                 },
             );
         }
-        if !input.retry_staged {
+        self.commit_reviewed(&expected, state.head, input.retry_staged, message)
+            .await
+    }
+
+    async fn commit_reviewed(
+        &self,
+        expected: &BTreeMap<String, Option<StagedFile>>,
+        head: Option<String>,
+        retry_staged: bool,
+        message: &str,
+    ) -> Result<(), Error> {
+        if !retry_staged {
             self.local(
-                ["add", "-A", "--"].into_iter().chain(paths),
+                ["add", "-A", "--"]
+                    .into_iter()
+                    .chain(expected.keys().map(String::as_str)),
                 "Git could not stage the selection. Refresh status and review the index.",
             )
             .await?;
         }
-        if self.staged().await? != expected || self.head().await? != state.head {
+        if &self.staged().await? != expected || self.head().await? != head {
             return Err(conflict(
                 "The staged content differs from the review. No commit was made; inspect the index.",
             ));
@@ -707,6 +752,186 @@ impl Repo {
             ["commit", "--no-verify", "--no-gpg-sign", "--cleanup=verbatim", "-m", message],
             "Git did not confirm the commit. Refresh status and check the commit identity and staged files before retrying.",
         ).await?;
+        Ok(())
+    }
+
+    async fn publish_drawing(&self, input: DrawingRevision) -> Result<PublishDrawing, Error> {
+        let DrawingRevision { path, revision } = input;
+        let root = self.root.clone();
+        let drawing = path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::workspace::check_drawing_revision(&root, &drawing, &revision)
+        })
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Drawing revision check failed.".into(),
+            )
+        })??;
+
+        let state = self.status().await?;
+        state.ready()?;
+        self.verify_index_flags().await?;
+        if !self.staged().await?.is_empty() {
+            return Err(conflict(
+                "The index already has staged changes. Review the existing index before publishing.",
+            ));
+        }
+        let head = state
+            .head
+            .as_deref()
+            .ok_or_else(|| conflict("Drawing publish requires existing upstream history."))?;
+        let upstream = state.require_upstream()?;
+        self.fetch(&upstream).await?;
+        let target = self
+            .upstream_head(&upstream)
+            .await?
+            .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
+        let change = state
+            .changes
+            .iter()
+            .find(|change| change.path.as_deref() == Some(path.as_str()));
+
+        let publish_head = if head != target {
+            self.verify_drawing_commit(&path, head, &target).await?;
+            if change.is_some() {
+                return Err(conflict(
+                    "The pending drawing commit has newer local edits. Handle the pending commit in the Git tab before publishing again.",
+                ));
+            }
+            self.verify_unchanged_drawing(&path, head).await?;
+            head.to_owned()
+        } else if let Some(change) = change {
+            if !change.regular {
+                return Err(unsupported_path());
+            }
+            let metadata = self
+                .file_metadata(&path)
+                .await?
+                .ok_or_else(|| stale("The drawing was removed. Reload it before publishing."))?;
+            let review = self.review(&path, change, Some(&metadata)).await?;
+            self.commit_reviewed(
+                &BTreeMap::from([(path.clone(), review.file)]),
+                Some(target.clone()),
+                false,
+                "Publish drawing",
+            )
+            .await?;
+            let committed = self.head().await?.ok_or_else(output_error)?;
+            self.verify_drawing_commit(&path, &committed, &target)
+                .await?;
+            committed
+        } else {
+            self.verify_unchanged_drawing(&path, head).await?;
+            return Ok(PublishDrawing::UpToDate);
+        };
+
+        Ok(match self.push_ref(&publish_head, &upstream).await {
+            Ok(()) => PublishDrawing::Published,
+            Err(error) => PublishDrawing::PushPending { message: error.1 },
+        })
+    }
+
+    async fn verify_drawing_commit(
+        &self,
+        path: &str,
+        head: &str,
+        parent: &str,
+    ) -> Result<(), Error> {
+        let history_conflict = || {
+            conflict(
+                "Local and upstream history differ. Pull upstream changes or handle pending commits in the Git tab before publishing.",
+            )
+        };
+        // Inspect the object's real parents, without revision walking or path filtering.
+        let commit = self
+            .local(
+                ["cat-file", "commit", head],
+                "Could not inspect the drawing commit.",
+            )
+            .await?;
+        let parents = commit
+            .split(|byte| *byte == b'\n')
+            .skip(1)
+            .take_while(|line| line.starts_with(b"parent "))
+            .filter_map(|line| line.strip_prefix(b"parent "));
+        if !parents.eq([parent.as_bytes()]) {
+            return Err(history_conflict());
+        }
+        let changes = self
+            .local(
+                [
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--raw",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    "-r",
+                    "-t",
+                    "-z",
+                    parent,
+                    head,
+                ],
+                "Could not inspect the committed paths.",
+            )
+            .await?;
+        let mut records = nul_bytes(&changes)?;
+        let mut drawing_changed = false;
+        // Check for unrelated empty trees too. Only the drawing's ancestor
+        // directories may differ.
+        while let Some(header) = records.next() {
+            let changed = records.next().ok_or_else(output_error)?;
+            let mut fields = header.split(|byte| *byte == b' ');
+            let old_mode = fields.next();
+            let new_mode = fields.next();
+            if changed == path.as_bytes()
+                && matches!(new_mode, Some(b"100644" | b"100755"))
+                && !drawing_changed
+            {
+                drawing_changed = true;
+            } else if !(matches!(old_mode, Some(b":000000" | b":040000"))
+                && new_mode == Some(b"040000")
+                && path
+                    .as_bytes()
+                    .strip_prefix(changed)
+                    .is_some_and(|suffix| suffix.starts_with(b"/")))
+            {
+                return Err(history_conflict());
+            }
+        }
+        if !drawing_changed {
+            return Err(history_conflict());
+        }
+        Ok(())
+    }
+
+    async fn verify_unchanged_drawing(&self, path: &str, head: &str) -> Result<(), Error> {
+        let entries = self
+            .local(
+                ["ls-tree", "-z", head, "--", path],
+                "Could not inspect the drawing in Git.",
+            )
+            .await?;
+        let records = nul_records(entries)?;
+        let [entry] = records.as_slice() else {
+            return Err(conflict(
+                "Git is not tracking this drawing. Check whether it is ignored.",
+            ));
+        };
+        let (metadata, filename) = entry.split_once('\t').ok_or_else(output_error)?;
+        let Some(oid) = metadata
+            .strip_prefix("100644 blob ")
+            .or_else(|| metadata.strip_prefix("100755 blob "))
+            .filter(|oid| valid_oid(oid) && filename == path)
+        else {
+            return Err(unsupported_path());
+        };
+        if self.hash_file(path).await? != oid {
+            return Err(conflict(
+                "The drawing differs from its committed contents. Review it in the Git panel before publishing.",
+            ));
+        }
         Ok(())
     }
 
@@ -719,6 +944,7 @@ impl Repo {
                     "--raw",
                     "--no-abbrev",
                     "--no-renames",
+                    "--ignore-submodules=none",
                     "-z",
                     "--no-ext-diff",
                 ],
@@ -855,7 +1081,11 @@ impl Repo {
             return Err(conflict("Create an initial commit before pushing."));
         }
         let upstream = state.require_upstream()?;
-        let refspec = format!("{}:{}", upstream.remote_ref(), upstream.remote_ref());
+        self.push_ref(&upstream.remote_ref(), &upstream).await
+    }
+
+    async fn push_ref(&self, source: &str, upstream: &Upstream) -> Result<(), Error> {
+        let refspec = format!("{source}:{}", upstream.remote_ref());
         checked(
             self.run(
                 [
