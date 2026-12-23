@@ -509,6 +509,38 @@ test("dropping OS files onto a nested folder imports editable documents without 
   await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
 });
 
+test("Git Pull is enabled with tracked edits and keeps unsaved browser drafts", async ({page}) => {
+  const file = join(root,"Existing.md");
+  execFileSync("git",["-C",root,"add","Existing.md"]);
+  execFileSync("git",["-C",root,"commit","-qm","Initial"]);
+  execFileSync("git",["-C",root,"remote","add","origin","git@github.com:fixture/vault.git"]);
+  execFileSync("git",["-C",root,"config","branch.main.remote","origin"]);
+  execFileSync("git",["-C",root,"config","branch.main.merge","refs/heads/main"]);
+  writeFileSync(file,"Saved local edit");
+  await start({noAuth:true});
+  await page.route("**/api/git/pull",async route => {
+    writeFileSync(file,"Remote version");
+    await route.fulfill({json:{}});
+  });
+  await page.route("**/api/file?*",route=>route.request().method()==="PUT"?route.abort():route.continue());
+  await page.goto(origin);
+  await page.getByRole("treeitem",{name:/Existing/}).click();
+  const editor = page.locator(".cm-content");
+  await expect(editor).toContainText("Saved local edit");
+  await editor.click();
+  await page.keyboard.insertText("Unsaved draft");
+  await page.keyboard.press("Control+s");
+  await expect(page.locator(".vault-status")).toHaveText("Save failed");
+  await page.locator(".vault-switch").getByText("Git").click();
+  const pull = page.getByRole("button",{name:"Pull",exact:true});
+  await expect(pull).toBeEnabled();
+  await pull.click();
+  await expect(page.getByText("Pull complete.",{exact:true})).toBeVisible();
+  await expect(page.locator(".vault-status")).toHaveText("Conflict");
+  await expect(editor).toContainText("Unsaved draft");
+  expect(readFileSync(file,"utf8")).toBe("Remote version");
+});
+
 test("the dedicated drawing window saves before publish, retries push and reloads after pull", async ({page}) => {
   const scene = JSON.stringify({type:"excalidraw",version:2,elements:[],appState:{},files:{}});
   const path = "Roundtrip.excalidraw";
@@ -546,16 +578,12 @@ test("the dedicated drawing window saves before publish, retries push and reload
   await page.mouse.move(540,430,{steps:10});
   await page.mouse.up();
 
-  const pull = page.getByRole("button",{name:"Pull changes",exact:true});
-  await pull.click();
-  await expect(page.getByRole("alert")).toContainText("your edits were kept");
-  expect(pulled).toBe(0);
   await page.getByRole("button",{name:"Publish drawing",exact:true}).click();
   await expect(page.getByRole("alert")).toContainText("Committed locally; push not confirmed");
   await page.getByRole("button",{name:"Retry push",exact:true}).click();
   await expect(page.getByText("Drawing published.",{exact:true})).toBeVisible();
   expect(published).toBe(2);
-  await pull.click();
+  await page.getByRole("button",{name:"Pull changes",exact:true}).click();
   await expect(page.getByText("Drawing updated from the repository.",{exact:true})).toBeVisible();
   await expect(page.locator("canvas.interactive")).toBeVisible();
   expect(pulled).toBe(1);

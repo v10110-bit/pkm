@@ -216,7 +216,7 @@ async fn reviewed_bytes_and_head_are_rechecked_and_staged_retry_is_explicit() {
 }
 
 #[tokio::test]
-async fn fetch_only_updates_tracking_and_pull_preserves_local_work() {
+async fn fetch_only_updates_tracking_and_pull_discards_tracked_edits() {
     let fixture = Fixture::new();
     let repo = fixture.repo().await;
     let head = repo.head().await.unwrap();
@@ -239,29 +239,34 @@ async fn fetch_only_updates_tracking_and_pull_preserves_local_work() {
     );
 
     stdfs::write(fixture.local.join("note.md"), "dirty\n").unwrap();
-    assert!(
-        repo.pull()
-            .await
-            .unwrap_err()
-            .1
-            .contains("clean working tree")
-    );
-    stdfs::write(fixture.local.join("note.md"), "base\n").unwrap();
+    git(&fixture.local, &["add", "--", "note.md"]);
+    stdfs::remove_file(fixture.local.join("old.md")).unwrap();
     stdfs::write(fixture.local.join("ignored.md"), "private local\n").unwrap();
-    assert_eq!(repo.pull().await.unwrap_err().0, StatusCode::CONFLICT);
+    stdfs::write(fixture.local.join("untracked.md"), "keep local\n").unwrap();
+    repo.pull().await.unwrap();
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("ignored.md")).unwrap(),
-        "private local\n"
+        "upstream ignored\n"
     );
-    assert_eq!(repo.head().await.unwrap(), head);
+    assert_eq!(
+        stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
+        "upstream\n"
+    );
+    assert!(fixture.local.join("old.md").is_file());
+    assert_eq!(
+        stdfs::read_to_string(fixture.local.join("untracked.md")).unwrap(),
+        "keep local\n"
+    );
+    assert!(repo.staged().await.unwrap().is_empty());
+    assert_eq!(repo.status().await.unwrap().behind, Some(0));
 
-    stdfs::remove_file(fixture.local.join("ignored.md")).unwrap();
+    // Pull still resets tracked edits when the branch tips already match.
+    stdfs::write(fixture.local.join("note.md"), "new draft\n").unwrap();
     repo.pull().await.unwrap();
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
         "upstream\n"
     );
-    assert_eq!(repo.status().await.unwrap().behind, Some(0));
 }
 
 const DRAWING: &str = "diagrams/[test].excalidraw";
@@ -605,7 +610,63 @@ async fn publish_refuses_non_drawings_and_linked_drawings() {
 }
 
 #[tokio::test]
-async fn divergent_history_and_non_fast_forward_push_are_refused() {
+async fn divergent_pull_replaces_local_branch_and_push_replaces_remote_branch() {
+    for pull in [true, false] {
+        let fixture = Fixture::new();
+        let repo = fixture.repo().await;
+        stdfs::write(fixture.local.join("note.md"), "local\n").unwrap();
+        repo.commit(selection(&repo, &["note.md"]).await)
+            .await
+            .unwrap();
+        stdfs::write(fixture.other.join("note.md"), "remote\n").unwrap();
+        git(&fixture.other, &["commit", "-am", "remote"]);
+        git(&fixture.other, &["push"]);
+        let local = git(&fixture.local, &["rev-parse", "HEAD"]);
+        let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+        let expected = if pull {
+            repo.pull().await.unwrap();
+            assert_eq!(git(&fixture.local, &["show", "HEAD:note.md"]), "remote\n");
+            remote
+        } else {
+            stdfs::write(fixture.local.join("note.md"), "not committed\n").unwrap();
+            repo.push().await.unwrap();
+            assert_eq!(git(&fixture.bare, &["show", "HEAD:note.md"]), "local\n");
+            local
+        };
+        assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), expected);
+        assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), expected);
+        let status = repo.status().await.unwrap();
+        assert_eq!((status.ahead, status.behind), (Some(0), Some(0)));
+    }
+}
+
+#[tokio::test]
+async fn push_lease_rejects_remote_change_after_fetch() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let state = repo.status().await.unwrap();
+    let upstream = state.require_upstream().unwrap();
+    repo.fetch(&upstream).await.unwrap();
+    let expected = repo.upstream_head(&upstream).await.unwrap().unwrap();
+    stdfs::write(fixture.local.join("note.md"), "local\n").unwrap();
+    git(&fixture.local, &["commit", "-am", "local"]);
+    let local = repo.head().await.unwrap().unwrap();
+    stdfs::write(fixture.other.join("note.md"), "remote\n").unwrap();
+    git(&fixture.other, &["commit", "-am", "remote"]);
+    git(&fixture.other, &["push"]);
+    let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        repo.push_ref(&local, &upstream, Some(&expected))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+}
+
+#[tokio::test]
+async fn unfinished_merge_still_blocks_pull_and_push() {
     let fixture = Fixture::new();
     let repo = fixture.repo().await;
     stdfs::write(fixture.local.join("note.md"), "local\n").unwrap();
@@ -615,13 +676,8 @@ async fn divergent_history_and_non_fast_forward_push_are_refused() {
         .unwrap();
     git(&fixture.other, &["commit", "-am", "remote"]);
     git(&fixture.other, &["push"]);
-    let local_head = repo.head().await.unwrap();
-    let remote_head = git(&fixture.bare, &["rev-parse", "HEAD"]);
-    assert_eq!(repo.push().await.unwrap_err().0, StatusCode::CONFLICT);
-    assert!(repo.pull().await.unwrap_err().1.contains("diverged"));
-    assert_eq!(repo.head().await.unwrap(), local_head);
-    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote_head);
-
+    let upstream = repo.status().await.unwrap().require_upstream().unwrap();
+    repo.fetch(&upstream).await.unwrap();
     let merge = git_process(&fixture.local, &["merge", "--no-edit", "origin/main"]);
     assert_eq!(merge.status.code(), Some(1));
     let status = repo.status().await.unwrap();
@@ -631,29 +687,22 @@ async fn divergent_history_and_non_fast_forward_push_are_refused() {
     assert!(review.revision.is_none());
     assert!(review.unstaged.contains("<<<<<<<"));
     assert!(repo.pull().await.unwrap_err().1.contains("unfinished"));
+    assert!(repo.push().await.unwrap_err().1.contains("unfinished"));
 }
 
 #[tokio::test]
-async fn pull_refuses_to_replace_directory_containing_ignored_files() {
+async fn pull_does_not_reset_if_fetch_fails() {
     let fixture = Fixture::new();
     let repo = fixture.repo().await;
     let head = repo.head().await.unwrap();
-    stdfs::write(fixture.other.join("scratch"), "remote file\n").unwrap();
-    git(&fixture.other, &["add", "--", "scratch"]);
-    git(&fixture.other, &["commit", "-m", "remote scratch file"]);
-    git(&fixture.other, &["push"]);
-    stdfs::create_dir(fixture.local.join("scratch")).unwrap();
-    stdfs::write(
-        fixture.local.join("scratch/local.md"),
-        "untracked ignored file\n",
-    )
-    .unwrap();
-    assert!(repo.status().await.unwrap().changes.is_empty());
+    git(&fixture.bare, &["update-ref", "-d", "refs/heads/main"]);
+    stdfs::write(fixture.local.join("note.md"), "keep this edit\n").unwrap();
     assert_eq!(repo.pull().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(repo.push().await.unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(repo.head().await.unwrap(), head);
     assert_eq!(
-        stdfs::read_to_string(fixture.local.join("scratch/local.md")).unwrap(),
-        "untracked ignored file\n"
+        stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
+        "keep this edit\n"
     );
 }
 

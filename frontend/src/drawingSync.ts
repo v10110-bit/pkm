@@ -18,11 +18,6 @@ export function useDrawingSync(doc: DocumentBuffer) {
 
   async function run(action: Action) {
     if (running.current || !doc.revision) return;
-    if (action === "pull" && doc.dirty) {
-      setFeedback({ text: "Pull paused. Save and publish this drawing first; your edits were kept.", warning: true });
-      return;
-    }
-
     running.current = true;
     setBusy(action);
     setFeedback(undefined);
@@ -43,10 +38,11 @@ export function useDrawingSync(doc: DocumentBuffer) {
           ? { text: `Committed locally; push not confirmed.${result.message ? ` ${result.message}` : ""}`, warning: true }
           : { text: result.outcome === "published" ? "Drawing published." : "Drawing is already published." });
       } else {
+        setPushPending(false);
         const previous = doc.revision;
         await doc.refresh();
         setFeedback(doc.dirty || doc.error
-          ? { text: "Pull finished, but the drawing could not reload. Any local edits were kept.", warning: true }
+          ? { text: doc.dirty ? "Vault pulled. Your unsaved drawing draft was kept in this tab." : "Vault pulled, but the drawing could not reload.", warning: true }
           : { text: doc.revision === previous ? "Pull complete. No new changes to this drawing." : "Drawing updated from the repository." });
       }
     } catch (reason) {

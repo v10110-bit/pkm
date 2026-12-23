@@ -85,7 +85,7 @@ windows can keep both versions.
 ## 6 · Manual Git
 
 Use a local bare remote plus two disposable clones. Add explicit clone,
-status, diffs, selective commits, fetch, push and safe pull. Verify exclusion
+status, diffs, selective commits, fetch, leased push and replacement pull. Verify exclusion
 of unselected changes, odd filenames, renamed/deleted files, dirty index,
 divergence, remote rejection, timeouts, ignored-file collisions and races
 with saves. Confirm editing alone performs no remote operation or commit.

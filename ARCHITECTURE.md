@@ -232,7 +232,7 @@ flowchart LR
 - Serialize Git operations with writes. Use short protected reads and reject
   saves as retryable when busy rather than accumulate unbounded request bodies.
   A slow remote may delay saving; start simple and measure. In the initiating
-  browser flush pending saves before commit/pull and stop if unsuccessful.
+  browser flush pending saves before committing and stop if unsuccessful.
 - Show branch, tracked/untracked/deleted files, conflicts and ahead/behind
   against **last fetched** upstream. No auto-fetch. Use machine-readable,
   NUL-delimited paths. Bound binary previews. Selection stays in the browser
@@ -241,15 +241,17 @@ flowchart LR
    verify the exact staged set and the snapshot taken at selection, then commit. Include
   both sides of renames. On failure expose staged state and allow explicit
   review/retry; never reset unrelated work.
-- Fetch updates remote knowledge only. Pull requires clean working tree,
-  no operation in progress and fast-forward only. Protect ignored files
-  against checkout collisions too. Refuse divergence with actionable
-  guidance; resolve in a separate clone or controlled maintenance session.
-  Push normally, never force. No automatic stash, clean, reset or rebase.
+- Fetch updates remote knowledge only. Explicit Pull fetches and hard-resets
+  the dedicated checkout to the fetched commit, without merging or cleaning
+  unrelated untracked files. It can overwrite files blocking tracked paths.
+  Explicit Push fetches and replaces the same remote branch with the local
+  committed tip using a lease pinned to the fetched commit. Neither action
+  runs during an unfinished Git operation. Unsaved browser drafts are retained
+  independently of the on-disk checkout.
 - Dedicated drawing publish uses the saved drawing revision and holds the
   same workspace lock across fetch, selective commit and push. It must not
-  send unrelated local commits. Pull uses the regular clean-checkout,
-  fast-forward-only operation and refreshes the open drawing on success.
+  send unrelated local commits or force-push. Pull uses the regular
+  vault-wide reset and revalidates the open drawing on success.
 - Search filenames from bounded traversal and text via cancellable ripgrep
   over allowed text types, literal query by default. No symlink following,
   `.git`, unbounded output or shell interpolation. Validate backlink
@@ -315,7 +317,7 @@ Read-only source inspection, not live UI testing or a production inventory:
 | Question | Recommended default | When to reconsider |
 |---|---|---|
 | Can other processes write the live checkout? | No. Dedicated clone, external edits through GitHub. | Direct VPS writers require coordination beyond an in-process lock. |
-| What if Git histories diverge? | Refuse automatic integration; resolve outside the UI. | Frequent divergence may justify an explicit merge workflow. |
+| What if Git histories diverge? | Explicit Pull takes the remote branch; explicit Push takes the local branch. | Use a separate clone if both histories need to be merged. |
 | May browsers retain unsaved content after closing? | Short-lived local recovery on trusted devices only, opt-in; clear on logout. | Shared devices favor memory-only drafts with a known crash-loss window. |
 
 Before connecting real data, check repository size, file types, path edge

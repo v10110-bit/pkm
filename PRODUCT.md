@@ -50,7 +50,9 @@ import/export feature or dependency on its storage or credentials.
   and conflicted. Never replace a dirty buffer on refresh or stale save.
 - Browse changed/untracked/deleted files, conflicts and known
   ahead/behind state. Select files, supply a message and commit. Pull
-  and push are deliberate actions. Report failures with next steps.
+  replaces the local checkout with upstream Git history and tracked files;
+  Push replaces the upstream branch with local commits. Neither merges.
+  Report failures with next steps.
 
 **Saved means on the VPS, not on GitHub.** External agents work through GitHub
 only. Remote edits appear locally after manual pull. No continuous sync.
@@ -75,8 +77,8 @@ read-only sharing are not MVP requirements.
 4. Open both on another device; verify independent workspace state. Race two
    saves and retain both versions. Simulate a network failure and recover.
 5. Review and commit only selected changes. Push to the test remote. Change a
-   note from another checkout, manually pull and verify clean tabs update and
-   dirty edits survive. Demonstrate refusal of unsafe operations.
+   note from another checkout, manually pull and verify tracked edits on disk
+   are replaced, clean tabs update and unsaved browser drafts survive.
 6. Replace the container. Verify credentials, revocation, uncommitted changes
    and Git history persist. Restore a backup separately before production use.
 

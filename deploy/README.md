@@ -37,6 +37,8 @@ To clone **once**, run `sh deploy/clone.sh` as the dedicated checkout owner
 with exported `PKM_REPOSITORY=owner/repository`, `PKM_ROOT` (a nonexistent
 destination) and `PKM_GIT_SSH_DIR`. The script requires pinned GitHub host
 keys and a repository deploy key; give it write access only for manual pushes.
+Rewriting a divergent GitHub branch with PKM Push also requires that its
+branch rules allow force pushes.
 Alternatively mount an existing dedicated checkout owned by UID 10001.
 Use a regular `.git` directory, standard SSH origin, matching upstream branch,
 no custom filters, worktrees, submodules or LFS. Never mount an untrusted

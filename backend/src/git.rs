@@ -1019,7 +1019,7 @@ impl Repo {
             return Ok(PublishDrawing::UpToDate);
         };
 
-        Ok(match self.push_ref(&publish_head, &upstream).await {
+        Ok(match self.push_ref(&publish_head, &upstream, None).await {
             Ok(()) => PublishDrawing::Published,
             Err(error) => PublishDrawing::PushPending { message: error.1 },
         })
@@ -1216,47 +1216,24 @@ impl Repo {
             conflict("Pull requires existing history. Clone the configured remote to start from its history.")
         })?;
         self.verify_index_flags().await?;
-        if !state.changes.is_empty() {
-            return Err(conflict(
-                "Pull requires a clean working tree and index. Commit or resolve local changes first.",
-            ));
-        }
         let upstream = state.require_upstream()?;
         self.fetch(&upstream).await?;
         let target = self
             .upstream_head(&upstream)
             .await?
             .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
-        if head == target {
-            return Ok(());
+        if head != target {
+            self.verify_tree(head).await?;
         }
-        let range = format!("{head}...{target}");
-        let counts = self
-            .local(
-                ["rev-list", "--left-right", "--count", &range],
-                "Could not compare local and upstream history.",
-            )
-            .await?;
-        let counts = std::str::from_utf8(&counts).map_err(|_| output_error())?;
-        let (ahead, behind) = counts.trim().split_once('\t').ok_or_else(output_error)?;
-        if behind == "0" {
-            return Ok(());
-        }
-        if ahead != "0" {
-            return Err(conflict(
-                "Local and upstream history diverged. Resolve in a separate clone or maintenance session.",
-            ));
-        }
-        self.verify_tree(head, true).await?;
-        self.verify_tree(&target, false).await?;
+        self.verify_tree(&target).await?;
         self.local(
-            ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", "--no-edit", &target],
-            "Pull could not fast-forward. Check for ignored files that overlap upstream paths or inspect the checkout in a maintenance session.",
+            ["reset", "--hard", "--no-recurse-submodules", &target],
+            "Pull could not replace the checkout. Refresh Git status or inspect it in a maintenance session.",
         ).await?;
         Ok(())
     }
 
-    async fn verify_tree(&self, tree: &str, check_files: bool) -> Result<(), Error> {
+    async fn verify_tree(&self, tree: &str) -> Result<(), Error> {
         let entries = self
             .local(
                 ["ls-tree", "-r", "-z", tree],
@@ -1272,11 +1249,6 @@ impl Repo {
                     "The Git tree contains unsupported paths, symlinks, or submodules. Inspect it in a maintenance session.",
                 ));
             }
-            if check_files && self.file_metadata(path).await?.is_none() {
-                return Err(conflict(
-                    "A tracked file is missing. Refresh status and inspect the checkout before pulling.",
-                ));
-            }
         }
         Ok(())
     }
@@ -1284,15 +1256,28 @@ impl Repo {
     async fn push(&self) -> Result<(), Error> {
         let state = self.status().await?;
         state.ready()?;
-        if state.head.is_none() {
-            return Err(conflict("Create an initial commit before pushing."));
-        }
+        let head = state
+            .head
+            .as_deref()
+            .ok_or_else(|| conflict("Create an initial commit before pushing."))?;
         let upstream = state.require_upstream()?;
-        self.push_ref(&upstream.remote_ref(), &upstream).await
+        self.fetch(&upstream).await?;
+        let target = self
+            .upstream_head(&upstream)
+            .await?
+            .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
+        self.push_ref(head, &upstream, Some(&target)).await
     }
 
-    async fn push_ref(&self, source: &str, upstream: &Upstream) -> Result<(), Error> {
-        let refspec = format!("{source}:{}", upstream.remote_ref());
+    async fn push_ref(
+        &self,
+        source: &str,
+        upstream: &Upstream,
+        expected: Option<&str>,
+    ) -> Result<(), Error> {
+        let remote_ref = upstream.remote_ref();
+        let refspec = format!("{source}:{remote_ref}");
+        let lease = expected.map(|oid| format!("--force-with-lease={remote_ref}:{oid}"));
         checked(
             self.run(
                 [
@@ -1300,14 +1285,19 @@ impl Repo {
                     "--no-verify",
                     "--no-recurse-submodules",
                     "--no-follow-tags",
-                    "origin",
-                    &refspec,
-                ],
+                ]
+                .into_iter()
+                .chain(lease.as_deref())
+                .chain(["origin", &refspec]),
                 OUTPUT_LIMIT,
                 Duration::from_secs(40),
             )
             .await?,
-            "Push was not confirmed. Check the SSH configuration and fetch to inspect the upstream; pushes are never forced.",
+            if expected.is_some() {
+                "Push was not confirmed. The remote may have changed during the push, or GitHub may have denied it. Check branch rules and SSH write access."
+            } else {
+                "Push was not confirmed. Check SSH write access and fetch to inspect the upstream. Drawing Publish does not force-push."
+            },
         )?;
         Ok(())
     }

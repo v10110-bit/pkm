@@ -155,7 +155,7 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
     let sent = false;
     const changesCheckout = action === "pull" || action === "commit";
     try {
-      if (changesCheckout) {
+      if (action === "commit") {
         try {
           await beforeAction();
         } catch (error) {
@@ -191,11 +191,11 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
   return (
     <section className="pkm-git-panel" aria-label="Git review">
       <div className="pkm-git-controls" role="group" aria-label="Git actions">
-        <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null || status.changes.length !== 0}
-          title={status?.changes.length ? "Pull requires a clean working tree and index" : "Fetch and fast-forward"}
+        <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null}
+          title="Replace the local vault with GitHub, discarding local tracked edits and unpublished commits"
           onClick={() => void run("pull")}><ArrowDown size={16} aria-hidden="true" />Pull</button>
         <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null}
-          title="Push local commits to origin" onClick={() => void run("push")}><ArrowUp size={16} aria-hidden="true" />Push</button>
+          title="Replace the GitHub branch with local commits, overwriting remote-only commits" onClick={() => void run("push")}><ArrowUp size={16} aria-hidden="true" />Push</button>
         <button type="submit" form="pkm-git-commit" className="pkm-git-commit-action" disabled={!!busy || !canCommit}>
           <Check size={16} aria-hidden="true" />Commit
         </button>

@@ -47,17 +47,21 @@ path.
 Use the sidebar search icon or Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
 drawing to open its independent URL. In Git, browse the folder tree of
 changed files, click any row or checkbox to select that file, and enter a
-commit message. Push and fast-forward pull are manual actions.
-Pull fetches before updating the branch. Resolve divergent
-history outside the running checkout. Do not edit the live checkout in
-another process.
+commit message. **Pull** and **Push** are manual, vault-wide replacement actions.
+Pull fetches and resets the checkout to the upstream branch, discarding
+unpublished commits and staged or unstaged tracked edits. Untracked or ignored
+files in the way of tracked paths can also be overwritten; there is no general
+cleanup. Unsaved browser drafts are not discarded.
+Push replaces the upstream branch with local committed history, including when
+that drops remote-only commits. A lease rejects the push if the remote branch
+moves after the fetch; GitHub rules must permit force pushes for rewrites.
+Neither action merges histories. Do not edit the live checkout in another process.
 
 In a dedicated drawing window, **Publish** saves and commits that drawing
-with its required image assets, then pushes to the tracked branch.
-It stops before sending unrelated local commits; handle those in the Git
-tab. **Pull** is branch-wide, requires a
-clean checkout, and reloads the drawing after a safe fast-forward. An external
-agent should edit and push from its own checkout.
+with its required image assets, then pushes without forcing. It stops before
+sending unrelated local commits; handle those in the Git tab. **Pull** uses
+the same vault-wide reset as the Git tab and reloads a clean open drawing.
+An external agent should edit and push from its own checkout.
 
 On save, PKM stores a drawing’s embedded images under `.pkm-assets/` at the
 root of the vault. Each filename is the SHA-256 digest of the image bytes;
