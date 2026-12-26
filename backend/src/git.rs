@@ -1019,7 +1019,7 @@ impl Repo {
             return Ok(PublishDrawing::UpToDate);
         };
 
-        Ok(match self.push_ref(&publish_head, &upstream, None).await {
+        Ok(match self.push_ref(&publish_head, &upstream).await {
             Ok(()) => PublishDrawing::Published,
             Err(error) => PublishDrawing::PushPending { message: error.1 },
         })
@@ -1222,24 +1222,27 @@ impl Repo {
             .upstream_head(&upstream)
             .await?
             .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
-        if head != target {
-            self.verify_tree(head).await?;
+        let next = self.combine(head, &target, "Pull vault changes").await?;
+        if next == head {
+            return Ok(());
         }
-        self.verify_tree(&target).await?;
+        self.tree(head).await?;
+        self.tree(&next).await?;
         self.local(
-            ["reset", "--hard", "--no-recurse-submodules", &target],
-            "Pull could not replace the checkout. Refresh Git status or inspect it in a maintenance session.",
+            ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", &next],
+            "Pull could not update the checkout. Commit or move any local files blocking incoming changes, then retry.",
         ).await?;
         Ok(())
     }
 
-    async fn verify_tree(&self, tree: &str) -> Result<(), Error> {
+    async fn tree(&self, tree: &str) -> Result<BTreeMap<String, String>, Error> {
         let entries = self
             .local(
                 ["ls-tree", "-r", "-z", tree],
                 "Could not inspect the checkout tree.",
             )
             .await?;
+        let mut files = BTreeMap::new();
         for entry in nul_records(entries)? {
             let (metadata, path) = entry.split_once('\t').ok_or_else(output_error)?;
             if !(metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob "))
@@ -1249,8 +1252,114 @@ impl Repo {
                     "The Git tree contains unsupported paths, symlinks, or submodules. Inspect it in a maintenance session.",
                 ));
             }
+            files.insert(path.to_owned(), metadata.to_owned());
         }
-        Ok(())
+        Ok(files)
+    }
+
+    // Both branch tips become parents. Compare whole files to the shared
+    // snapshot; never let a text merge combine two versions of a drawing.
+    async fn combine(
+        &self,
+        receiver: &str,
+        sender: &str,
+        message: &'static str,
+    ) -> Result<String, Error> {
+        if receiver == sender {
+            return Ok(receiver.to_owned());
+        }
+        let bases = self
+            .local(
+                ["merge-base", "--all", receiver, sender],
+                "The branches have no common history. Inspect them in a maintenance session.",
+            )
+            .await?;
+        let bases = std::str::from_utf8(&bases).map_err(|_| output_error())?;
+        let base = bases.trim_end();
+        if base.contains('\n') {
+            return Err(conflict(
+                "The branches have multiple common bases. Inspect them in a maintenance session.",
+            ));
+        }
+        if !valid_oid(base) {
+            return Err(output_error());
+        }
+        if base == receiver || base == sender {
+            return Ok(if base == receiver { sender } else { receiver }.to_owned());
+        }
+
+        let base = self.tree(base).await?;
+        let incoming = self.tree(sender).await?;
+        let mut merged = self.tree(receiver).await?;
+        for path in base.keys() {
+            if !incoming.contains_key(path) {
+                merged.remove(path);
+            }
+        }
+        for (path, entry) in incoming {
+            if base.get(&path) != Some(&entry) {
+                merged.insert(path, entry);
+            }
+        }
+        let mut entries = Vec::new();
+        for (path, entry) in &merged {
+            if path
+                .match_indices('/')
+                .any(|(i, _)| merged.contains_key(&path[..i]))
+            {
+                return Err(conflict(
+                    "One branch uses a path as a file and the other as a folder. Rename one before syncing.",
+                ));
+            }
+            entries.extend_from_slice(format!("{entry}\t{path}\0").as_bytes());
+        }
+
+        // Build the merged snapshot without touching the live index or files.
+        let scratch = tempfile::tempdir()?;
+        let input = scratch.path().join("entries");
+        fs::write(&input, entries).await?;
+        let input = fs::File::open(input).await?.into_std().await;
+        let index = scratch.path().join("index");
+        self.sync_index(&index, ["update-index", "-z", "--index-info"], input.into())
+            .await?;
+        let tree = object_id(
+            self.sync_index(&index, ["write-tree"], std::process::Stdio::null())
+                .await?,
+        )?;
+        object_id(
+            self.local(
+                [
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    receiver,
+                    "-p",
+                    sender,
+                    "-m",
+                    message,
+                ],
+                "Could not create the sync commit. Check the Git commit identity.",
+            )
+            .await?,
+        )
+    }
+
+    async fn sync_index(
+        &self,
+        index: &Path,
+        args: impl IntoIterator<Item = &'static str>,
+        input: std::process::Stdio,
+    ) -> Result<Vec<u8>, Error> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(command::timeout_error());
+        }
+        let mut cmd = command::command(Some(&self.root));
+        cmd.env("GIT_INDEX_FILE", index).args(args);
+        checked(
+            command::collect_with_input(cmd, input, 256, remaining.min(LOCAL_TIMEOUT)).await?,
+            "Could not build the combined Git snapshot.",
+        )
     }
 
     async fn push(&self) -> Result<(), Error> {
@@ -1266,18 +1375,12 @@ impl Repo {
             .upstream_head(&upstream)
             .await?
             .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
-        self.push_ref(head, &upstream, Some(&target)).await
+        let next = self.combine(&target, head, "Push vault changes").await?;
+        self.push_ref(&next, &upstream).await
     }
 
-    async fn push_ref(
-        &self,
-        source: &str,
-        upstream: &Upstream,
-        expected: Option<&str>,
-    ) -> Result<(), Error> {
-        let remote_ref = upstream.remote_ref();
-        let refspec = format!("{source}:{remote_ref}");
-        let lease = expected.map(|oid| format!("--force-with-lease={remote_ref}:{oid}"));
+    async fn push_ref(&self, source: &str, upstream: &Upstream) -> Result<(), Error> {
+        let refspec = format!("{source}:{}", upstream.remote_ref());
         checked(
             self.run(
                 [
@@ -1285,19 +1388,14 @@ impl Repo {
                     "--no-verify",
                     "--no-recurse-submodules",
                     "--no-follow-tags",
-                ]
-                .into_iter()
-                .chain(lease.as_deref())
-                .chain(["origin", &refspec]),
+                    "origin",
+                    &refspec,
+                ],
                 OUTPUT_LIMIT,
                 Duration::from_secs(40),
             )
             .await?,
-            if expected.is_some() {
-                "Push was not confirmed. The remote may have changed during the push, or GitHub may have denied it. Check branch rules and SSH write access."
-            } else {
-                "Push was not confirmed. Check SSH write access and fetch to inspect the upstream. Drawing Publish does not force-push."
-            },
+            "Push was not confirmed. The remote may have changed, or GitHub may have denied it. Check branch rules and SSH write access.",
         )?;
         Ok(())
     }

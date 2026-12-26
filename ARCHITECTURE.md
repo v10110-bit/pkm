@@ -241,17 +241,18 @@ flowchart LR
    verify the exact staged set and the snapshot taken at selection, then commit. Include
   both sides of renames. On failure expose staged state and allow explicit
   review/retry; never reset unrelated work.
-- Fetch updates remote knowledge only. Explicit Pull fetches and hard-resets
-  the dedicated checkout to the fetched commit, without merging or cleaning
-  unrelated untracked files. It can overwrite files blocking tracked paths.
-  Explicit Push fetches and replaces the same remote branch with the local
-  committed tip using a lease pinned to the fetched commit. Neither action
-  runs during an unfinished Git operation. Unsaved browser drafts are retained
-  independently of the on-disk checkout.
+- Fetch updates remote knowledge only. Pull and Push use the common ancestor
+  to identify changes by exact path. Preserve receiver-only changes and take
+  the sender's complete file (or deletion) when both sides changed it. Use a
+  fast-forward when possible; otherwise build a two-parent commit without
+  changing the live index. Pull fast-forwards to the result, refusing to
+  overwrite drafts or files in the way. Push sends the result without force
+  or changes to the local checkout. Neither runs during an unfinished Git
+  operation. Unsaved browser drafts are retained independently.
 - Dedicated drawing publish uses the saved drawing revision and holds the
   same workspace lock across fetch, selective commit and push. It must not
   send unrelated local commits or force-push. Pull uses the regular
-  vault-wide reset and revalidates the open drawing on success.
+  vault-wide sync and revalidates the open drawing on success.
 - Search filenames from bounded traversal and text via cancellable ripgrep
   over allowed text types, literal query by default. No symlink following,
   `.git`, unbounded output or shell interpolation. Validate backlink
@@ -317,7 +318,7 @@ Read-only source inspection, not live UI testing or a production inventory:
 | Question | Recommended default | When to reconsider |
 |---|---|---|
 | Can other processes write the live checkout? | No. Dedicated clone, external edits through GitHub. | Direct VPS writers require coordination beyond an in-process lock. |
-| What if Git histories diverge? | Explicit Pull takes the remote branch; explicit Push takes the local branch. | Use a separate clone if both histories need to be merged. |
+| What if Git histories diverge? | Preserve both histories and one-sided changes; the sender wins on overlapping paths. | Use a separate clone for a custom merge. |
 | May browsers retain unsaved content after closing? | Short-lived local recovery on trusted devices only, opt-in; clear on logout. | Shared devices favor memory-only drafts with a known crash-loss window. |
 
 Before connecting real data, check repository size, file types, path edge

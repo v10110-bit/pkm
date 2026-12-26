@@ -192,10 +192,10 @@ export function GitPanel({ beforeAction, onChange }: { beforeAction: () => Promi
     <section className="pkm-git-panel" aria-label="Git review">
       <div className="pkm-git-controls" role="group" aria-label="Git actions">
         <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null}
-          title="Replace the local vault with GitHub, discarding local tracked edits and unpublished commits"
+          title="Bring in GitHub changes. GitHub wins where both sides changed a file."
           onClick={() => void run("pull")}><ArrowDown size={16} aria-hidden="true" />Pull</button>
         <button type="button" disabled={!!busy || !status?.upstream || !branchesReady || status.head === null}
-          title="Replace the GitHub branch with local commits, overwriting remote-only commits" onClick={() => void run("push")}><ArrowUp size={16} aria-hidden="true" />Push</button>
+          title="Send committed changes. Local wins where both sides changed a file." onClick={() => void run("push")}><ArrowUp size={16} aria-hidden="true" />Push</button>
         <button type="submit" form="pkm-git-commit" className="pkm-git-commit-action" disabled={!!busy || !canCommit}>
           <Check size={16} aria-hidden="true" />Commit
         </button>

@@ -238,7 +238,7 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
           {doc.status==="Saved" && <Check size={14}/>} {doc.status}
         </button>}
         {drawingWindow && <>
-          <button type="button" className="vault-sync-action" aria-label="Pull changes" title="Replace the entire local vault with GitHub, discarding local tracked edits and unpublished commits"
+          <button type="button" className="vault-sync-action" aria-label="Pull changes" title="Bring in vault-wide GitHub changes. GitHub wins where both sides changed a file."
             disabled={!doc.revision || !!sync.busy} onClick={()=>void sync.run("pull")}>
             <ArrowDown aria-hidden="true"/><span>Pull</span>
           </button>

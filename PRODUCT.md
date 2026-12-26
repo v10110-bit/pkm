@@ -50,8 +50,9 @@ import/export feature or dependency on its storage or credentials.
   and conflicted. Never replace a dirty buffer on refresh or stale save.
 - Browse changed/untracked/deleted files, conflicts and known
   ahead/behind state. Select files, supply a message and commit. Pull
-  replaces the local checkout with upstream Git history and tracked files;
-  Push replaces the upstream branch with local commits. Neither merges.
+  takes the upstream version of overlapping files; Push takes the local
+  committed version. Both preserve one-sided changes and both histories,
+  without merging file contents or forcing a push.
   Report failures with next steps.
 
 **Saved means on the VPS, not on GitHub.** External agents work through GitHub
@@ -77,8 +78,8 @@ read-only sharing are not MVP requirements.
 4. Open both on another device; verify independent workspace state. Race two
    saves and retain both versions. Simulate a network failure and recover.
 5. Review and commit only selected changes. Push to the test remote. Change a
-   note from another checkout, manually pull and verify tracked edits on disk
-   are replaced, clean tabs update and unsaved browser drafts survive.
+   note from another checkout, manually pull and verify one-sided changes
+   survive, the remote version wins on overlapping paths, and drafts survive.
 6. Replace the container. Verify credentials, revocation, uncommitted changes
    and Git history persist. Restore a backup separately before production use.
 

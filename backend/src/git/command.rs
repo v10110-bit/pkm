@@ -117,12 +117,21 @@ pub(super) async fn run(
 }
 
 pub(super) async fn collect(
+    command: Command,
+    limit: usize,
+    duration: Duration,
+) -> Result<Output, Error> {
+    collect_with_input(command, Stdio::null(), limit, duration).await
+}
+
+pub(super) async fn collect_with_input(
     mut command: Command,
+    input: Stdio,
     limit: usize,
     duration: Duration,
 ) -> Result<Output, Error> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
