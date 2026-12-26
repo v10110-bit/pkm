@@ -24,8 +24,9 @@ import/export feature or dependency on its storage or credentials.
 - Use a compact, keyboard-friendly workspace, not a dashboard. A collapsible
   tree sits beside tabs and a toolbar with search, view modes and save status.
   Keep Git visible but unobtrusive. Support light/dark themes and narrow screens.
-  Drop a vault file from the tree onto the tab strip to open or focus its tab
-  without moving the file. The tab context menu closes all tabs or only those
+  Drop a vault file from the tree at the chosen position in the tab strip
+  without moving the file or duplicating its tab. Drag open tabs to reorder
+  them. The tab context menu closes all tabs or only those
   to the left or right of the chosen tab. Tabs with unsaved edits that cannot
   be saved stay open.
 - Choose type, then enter a path. Markdown + `IT/Network/HTTP` creates missing

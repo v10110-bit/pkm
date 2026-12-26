@@ -343,7 +343,7 @@ test("desktop explorer renames and drags files and folders without overwriting",
   expect(existsSync(join(root,"Archive","Existing.md"))).toBe(false);
 });
 
-test("sidebar files drop onto the tab strip without moving or duplicating files", async ({page}) => {
+test("sidebar files drop at the chosen tab position without moving or duplicating files", async ({page}) => {
   mkdirSync(join(root,"Folder"));
   writeFileSync(join(root,"Second.md"),"# Second\n");
   await start({noAuth:true});
@@ -352,13 +352,22 @@ test("sidebar files drop onto the tab strip without moving or duplicating files"
   const tree = page.getByRole("tree",{name:"Workspace files"});
   const strip = page.locator(".vault-strip");
   const tabs = strip.locator(".vault-tab span");
-  const drop = (name:string) => tree.getByTitle(name,{exact:true}).dragTo(strip,{steps:10});
+  const row = (name:string) => tree.getByTitle(name,{exact:true});
+  const drop = (name:string) => row(name).dragTo(strip,{steps:10});
   await drop("Existing.md");
   await expect(tabs).toHaveText(["Existing.md"]);
-  await drop("Second.md");
-  await expect(tabs).toHaveText(["Existing.md","Second.md"]);
+  const second = (await row("Second.md").boundingBox())!;
+  const firstTab = (await strip.locator('[data-tab-path="Existing.md"]').boundingBox())!;
+  await page.mouse.move(second.x+second.width/2,second.y+second.height/2);
+  await page.mouse.down();
+  await page.mouse.move(firstTab.x+5,firstTab.y+20,{steps:12});
+  await expect(strip.locator('[data-tab-path="Existing.md"]')).toHaveAttribute("data-drop-side","before");
+  await page.mouse.up();
+  await expect(tabs).toHaveText(["Second.md","Existing.md"]);
   await expect(page.locator(".vault-line>span")).toHaveText("Second.md");
-  await drop("Existing.md");
+  await row("Existing.md").dragTo(strip.locator('[data-tab-path="Second.md"]'),{
+    targetPosition:{x:5,y:20},steps:10,
+  });
   await expect(tabs).toHaveText(["Existing.md","Second.md"]);
   await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
   await drop("Folder");
@@ -366,6 +375,35 @@ test("sidebar files drop onto the tab strip without moving or duplicating files"
   await expect(tabs).toHaveText(["Existing.md","Second.md"]);
   await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
   expect(readFileSync(join(root,"Second.md"),"utf8")).toBe("# Second\n");
+});
+
+test("open tabs can be reordered without changing the active document", async ({page}) => {
+  for (const name of ["First","Second","Third"]) writeFileSync(join(root,`${name}.md`),`# ${name}\n`);
+  await start({noAuth:true});
+  await page.goto(origin);
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  const strip = page.locator(".vault-strip");
+  const tabs = strip.locator(".vault-tab span");
+  const tab = (name:string) => strip.getByTitle(`${name}.md`,{exact:true});
+  const edge = (name:string) => strip.locator(`[data-tab-path="${name}.md"]`);
+  for (const name of ["First","Second","Third"]) await tree.getByTitle(`${name}.md`,{exact:true}).click();
+
+  await tab("Third").dragTo(edge("First"),{targetPosition:{x:5,y:20},steps:12});
+  await expect(tabs).toHaveText(["Third.md","First.md","Second.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Third.md");
+  await tab("First").dragTo(edge("Second"),{
+    targetPosition:{x:(await edge("Second").boundingBox())!.width-5,y:20},steps:12,
+  });
+  await expect(tabs).toHaveText(["Third.md","Second.md","First.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Third.md");
+
+  await tab("Third").dragTo(page.locator(".vault-line"),{steps:12});
+  await expect(tabs).toHaveText(["Third.md","Second.md","First.md"]);
+  await tab("First").press("Alt+Shift+ArrowLeft");
+  await expect(tabs).toHaveText(["Third.md","First.md","Second.md"]);
+  await page.reload();
+  await expect(tabs).toHaveText(["Third.md","First.md","Second.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Third.md");
 });
 
 test("tab context actions use the clicked tab and keep drafts that fail to save", async ({page}) => {

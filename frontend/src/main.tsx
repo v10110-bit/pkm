@@ -9,6 +9,7 @@ import { Explorer, FileIcon, QuickSearch } from "./Explorer";
 import { GitPanel } from "./GitPanel";
 import { useDrawingSync } from "./drawingSync";
 import { changed, DocumentBuffer, editable, fileUrl, isDrawing, problem, readPref, remember } from "./documents";
+import { placeTab, tabDropAt, type TabDrop } from "./tabPlacement";
 import "./shell.css";
 
 Object.assign(window, { EXCALIDRAW_ASSET_PATH: "/" });
@@ -76,9 +77,11 @@ function Attachment({path}:{path:string}) {
 }
 type TabMenu = {path:string; opener:HTMLButtonElement; x:number; y:number};
 type CloseScope = "all" | "left" | "right";
+const tabDragType = "application/x-pkm-tab";
 
-function Tab({path,selected,open,close,onMenu}:{
+function Tab({path,selected,open,close,onMenu,dropSide,onShift}:{
   path:string;selected:boolean;open:()=>void;close:()=>void;onMenu:(menu:TabMenu)=>void;
+  dropSide?:TabDrop["side"];onShift:(after:boolean)=>void;
 }) {
   const doc = buffer(path);
   useSyncExternalStore(doc.subscribe, doc.snapshot);
@@ -86,7 +89,7 @@ function Tab({path,selected,open,close,onMenu}:{
     const {left,bottom} = opener.getBoundingClientRect();
     onMenu({path,opener,x:left,y:bottom});
   }
-  return <div className="vault-tab" data-active={selected}
+  return <div className="vault-tab" data-active={selected} data-tab-path={path} data-drop-side={dropSide}
     onContextMenu={event=>{
       event.preventDefault();
       const opener = event.currentTarget.querySelector("button");
@@ -94,16 +97,69 @@ function Tab({path,selected,open,close,onMenu}:{
       if (event.clientX || event.clientY) onMenu({path,opener,x:event.clientX,y:event.clientY});
       else keyboardMenu(opener);
     }}>
-    <button title={path} aria-current={selected ? "page" : undefined} aria-haspopup="menu" onClick={open}
+    <button title={path} draggable aria-current={selected ? "page" : undefined} aria-haspopup="menu" onClick={open}
+      aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight"
       onKeyDown={event=>{
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
           event.preventDefault();
           keyboardMenu(event.currentTarget);
+        } else if (event.altKey && event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+          event.preventDefault();
+          onShift(event.key === "ArrowRight");
         }
       }}>
       <FileIcon path={path}/><span>{leaf(path)}</span>{doc.dirty && <b>•</b>}
     </button>
     <button aria-label={`Close ${path}`} onClick={close}><X size={14}/></button>
+  </div>;
+}
+
+function TabStrip({tabs,active,open,close,onMenu,reorder,sidebarHint}:{
+  tabs:string[];active:string;open:(path:string)=>void;close:(path:string)=>void;
+  onMenu:(menu:TabMenu)=>void;reorder:(source:string,target:TabDrop)=>void;sidebarHint:TabDrop | null;
+}) {
+  const source = useRef<string | null>(null);
+  const [hint,setHint] = useState<TabDrop | null>(null);
+  const marker = hint ?? sidebarHint;
+  const markerPath = marker ? marker.path ?? tabs.at(-1) : undefined;
+  function end() {
+    source.current = null;
+    setHint(null);
+  }
+  return <div className="vault-strip" data-open-file-drop
+    onDragStart={event=>{
+      if (!(event.target instanceof Element)) return;
+      const path = event.target.closest<HTMLElement>("button[draggable=true]")?.closest<HTMLElement>("[data-tab-path]")?.dataset.tabPath;
+      if (!path) return;
+      event.dataTransfer.setData(tabDragType,"");
+      event.dataTransfer.effectAllowed = "move";
+      source.current = path;
+    }}
+    onDragOver={event=>{
+      if (!source.current || !event.dataTransfer.types.includes(tabDragType)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      const drop = tabDropAt(event.target instanceof Element ? event.target : null,event.clientX);
+      const next = drop?.path === source.current ? null : drop;
+      setHint(current=>current?.path === next?.path && current?.side === next?.side ? current : next);
+    }}
+    onDragLeave={event=>{
+      if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setHint(null);
+    }}
+    onDrop={event=>{
+      if (!source.current || !event.dataTransfer.types.includes(tabDragType)) return;
+      event.preventDefault();
+      const drop = tabDropAt(event.target instanceof Element ? event.target : null,event.clientX);
+      if (drop) reorder(source.current,drop);
+      end();
+    }}
+    onDragEnd={end}>
+    {tabs.map((tab,index)=><Tab key={tab} path={tab} selected={tab===active}
+      open={()=>open(tab)} close={()=>close(tab)} onMenu={onMenu} dropSide={markerPath === tab ? marker?.side : undefined}
+      onShift={after=>{
+        const path = tabs[index+(after ? 1 : -1)];
+        if (path) reorder(tab,{path,side:after ? "after" : "before"});
+      }}/>)}
   </div>;
 }
 
@@ -182,6 +238,7 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     path:dedicated ? diagram : readPref("active",""),
   }));
   const [tabMenu,setTabMenu] = useState<TabMenu | null>(null);
+  const [sidebarHint,setSidebarHint] = useState<TabDrop | null>(null);
   const dismissTabMenu = useCallback(()=>setTabMenu(null),[]);
   const [dark,setDark] = useState(()=>readPref("dark",matchMedia("(prefers-color-scheme: dark)").matches));
   const [width,setWidth] = useState(()=>readPref("width",290));
@@ -203,9 +260,12 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     if (editable(doc.path)) void doc.refresh();
     changed();
   },[doc]);
-  const open = useCallback((target:string)=>{
+  const open = useCallback((target:string,drop?:TabDrop)=>{
     if (dedicated) return;
-    setTabState(old=>({tabs:old.tabs.includes(target) ? old.tabs : [...old.tabs,target],path:target}));
+    setTabState(old=>({
+      tabs:drop ? placeTab(old.tabs,target,drop) : old.tabs.includes(target) ? old.tabs : [...old.tabs,target],
+      path:target,
+    }));
     setSearch(false);
     if (mobile.matches) setSidebar(false);
   },[]);
@@ -272,6 +332,13 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
       return {tabs:next,path:closed.has(current.path) ? fallback : current.path};
     });
   }
+  function reorder(source:string,target:TabDrop) {
+    if (source === target.path) return;
+    setTabState(current=>{
+      if (!current.tabs.includes(source)) return current;
+      return {...current,tabs:placeTab(current.tabs,source,target)};
+    });
+  }
   function move(from:string,to:string|null) {
     const replace = (p:string) => {
       if (p!==from && !p.startsWith(from+"/")) return p;
@@ -288,7 +355,9 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     {!minimal && sidebar && <>
       <button className="vault-scrim" aria-label="Close sidebar" onClick={()=>setSidebar(false)}/>
       <aside className="vault-side" style={{width}}>
-        <Explorer active={path} onOpen={open} beforeAction={flushAll} onMove={move} refresh={epoch}
+        <Explorer active={path} onOpen={open} onTabDrop={open} onTabHover={next=>{
+          setSidebarHint(current=>current?.path === next?.path && current?.side === next?.side ? current : next);
+        }} beforeAction={flushAll} onMove={move} refresh={epoch}
           alternatePanel={git ? <GitPanel beforeAction={flushAll} onChange={refresh}/> : undefined}
           header={newButton => <div className="vault-brand"><Layers size={19}/><strong>PKM</strong>
             {newButton}
@@ -306,8 +375,8 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     <main className="vault-main">
       {!minimal && <div className="vault-tabs">
         {!sidebar && <button title="Open sidebar" onClick={()=>setSidebar(true)}><PanelLeft/></button>}
-        <div className="vault-strip" data-open-file-drop>{tabs.map(t=><Tab key={t} path={t} selected={t===path}
-          open={()=>open(t)} close={()=>void close([t])} onMenu={setTabMenu}/>)}</div>
+        <TabStrip tabs={tabs} active={path} open={open} close={t=>void close([t])}
+          onMenu={setTabMenu} reorder={reorder} sidebarHint={sidebarHint}/>
          {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
          <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
       </div>}

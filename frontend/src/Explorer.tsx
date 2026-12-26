@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { checked, endpoint, message, post } from './explorer/api'
 import { Dialog } from './explorer/Dialog'
 import { basename, createKinds, dirname, displayName, FileIcon, fileLabel, isUploadable, parents, typedPath, uploadExtensions } from './explorer/files'
+import { tabDropAt, type TabDrop } from './tabPlacement'
 import './explorer.css'
 
 export { FileIcon } from './explorer/files'
@@ -14,6 +15,8 @@ export { QuickSearch } from './explorer/QuickSearch'
 type Props = {
   active: string
   onOpen: (path: string) => void
+  onTabHover: (target: TabDrop | null) => void
+  onTabDrop: (path: string, target: TabDrop) => void
   beforeAction: () => Promise<void>
   onMove: (path: string, to: string | null) => void
   refresh: number
@@ -490,7 +493,7 @@ function ExplorerAction({ action, beforeAction, onDone, onClose }: {
   )
 }
 
-export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header, navigation, alternatePanel }: Props) {
+export function Explorer({ active, onOpen, onTabHover, onTabDrop, beforeAction, onMove, refresh, header, navigation, alternatePanel }: Props) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
   const menuPanel = useRef<HTMLDivElement>(null)
   const tree = useRef<HTMLDivElement>(null)
@@ -657,6 +660,7 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
 
   async function drop({ operation, canceled, nativeEvent }: DragEndEvent) {
     setDragSource(null)
+    onTabHover(null)
     if (canceled || transferPending.current || action) return
     const source = rows.find(({ path }) => path === operation.source?.id)
     // Re-hit-test at release: auto-scroll or a last pointer move can precede
@@ -664,8 +668,10 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
     const hit = nativeEvent instanceof PointerEvent
       ? document.elementFromPoint(nativeEvent.clientX, nativeEvent.clientY)
       : operation.target?.element
-    if (source && !source.dir && hit?.closest('[data-open-file-drop]')) {
-      onOpen(source.path)
+    const placement = source && !source.dir && nativeEvent instanceof PointerEvent
+      ? tabDropAt(hit ?? null, nativeEvent.clientX) : null
+    if (source && placement) {
+      onTabDrop(source.path, placement)
       return
     }
     const zone = hit?.closest('[data-drop-directory]')
@@ -778,6 +784,12 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
         onDragStart={({ operation }) => {
           setDragSource(rows.find(({ path }) => path === operation.source?.id) ?? null)
           setMenu(null)
+        }}
+        onDragMove={({ operation, nativeEvent }) => {
+          if (!dragSource || dragSource.dir) return
+          const {x,y} = operation.position.current
+          const point = nativeEvent instanceof PointerEvent ? {x:nativeEvent.clientX,y:nativeEvent.clientY} : {x,y}
+          onTabHover(tabDropAt(document.elementFromPoint(point.x,point.y), point.x))
         }}
         onDragEnd={(event) => void drop(event)}
       >
