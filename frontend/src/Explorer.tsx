@@ -661,9 +661,14 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
     const source = rows.find(({ path }) => path === operation.source?.id)
     // Re-hit-test at release: auto-scroll or a last pointer move can precede
     // dnd-kit's next collision update.
-    const zone = nativeEvent instanceof PointerEvent
-      ? dropZoneAt(nativeEvent.clientX, nativeEvent.clientY)
+    const hit = nativeEvent instanceof PointerEvent
+      ? document.elementFromPoint(nativeEvent.clientX, nativeEvent.clientY)
       : operation.target?.element
+    if (source && !source.dir && hit?.closest('[data-open-file-drop]')) {
+      onOpen(source.path)
+      return
+    }
+    const zone = hit?.closest('[data-drop-directory]')
     const directory = zone && tree.current?.contains(zone) ? zone.getAttribute('data-drop-directory') : null
     if (!source || directory === null) return
     const destination = dropDestination(source, directory)
@@ -742,7 +747,7 @@ export function Explorer({ active, onOpen, beforeAction, onMove, refresh, header
   }
 
   return (
-    <section className="pkm-explorer" aria-label="Workspace explorer"
+    <section className="pkm-explorer" aria-label="Workspace explorer" data-dragging-file={!!dragSource && !dragSource.dir}
       onDragOver={(event) => {
         if (event.defaultPrevented || !event.dataTransfer.types.includes('Files')) return
         event.preventDefault()

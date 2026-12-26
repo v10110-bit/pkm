@@ -343,6 +343,74 @@ test("desktop explorer renames and drags files and folders without overwriting",
   expect(existsSync(join(root,"Archive","Existing.md"))).toBe(false);
 });
 
+test("sidebar files drop onto the tab strip without moving or duplicating files", async ({page}) => {
+  mkdirSync(join(root,"Folder"));
+  writeFileSync(join(root,"Second.md"),"# Second\n");
+  await start({noAuth:true});
+  await page.goto(origin);
+
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  const strip = page.locator(".vault-strip");
+  const tabs = strip.locator(".vault-tab span");
+  const drop = (name:string) => tree.getByTitle(name,{exact:true}).dragTo(strip,{steps:10});
+  await drop("Existing.md");
+  await expect(tabs).toHaveText(["Existing.md"]);
+  await drop("Second.md");
+  await expect(tabs).toHaveText(["Existing.md","Second.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Second.md");
+  await drop("Existing.md");
+  await expect(tabs).toHaveText(["Existing.md","Second.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
+  await drop("Folder");
+  await expect(tree.locator("[data-dnd-dragging]")).toHaveCount(0);
+  await expect(tabs).toHaveText(["Existing.md","Second.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Existing.md");
+  expect(readFileSync(join(root,"Second.md"),"utf8")).toBe("# Second\n");
+});
+
+test("tab context actions use the clicked tab and keep drafts that fail to save", async ({page}) => {
+  for (const name of ["Left","Middle","Right"]) writeFileSync(join(root,`${name}.md`),`# ${name}\n`);
+  await start({noAuth:true});
+  await page.goto(origin);
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  const strip = page.locator(".vault-strip");
+  const tabs = strip.locator(".vault-tab span");
+  const tab = (name:string) => strip.getByTitle(`${name}.md`,{exact:true});
+  for (const name of ["Left","Middle","Right"]) await tree.getByTitle(`${name}.md`,{exact:true}).click();
+
+  await tab("Middle").click({button:"right"});
+  await page.getByRole("menuitem",{name:"Close Tabs to the Left"}).click();
+  await expect(tabs).toHaveText(["Middle.md","Right.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Right.md");
+
+  await tab("Middle").press("Shift+F10");
+  await expect(page.getByRole("menuitem",{name:"Close Tabs to the Left"})).toBeDisabled();
+  const right = page.getByRole("menuitem",{name:"Close Tabs to the Right"});
+  await page.getByRole("menuitem",{name:"Close All",exact:true}).press("ArrowDown");
+  await expect(right).toBeFocused();
+  await right.press("Enter");
+  await expect(tabs).toHaveText(["Middle.md"]);
+  await expect(page.locator(".vault-line>span")).toHaveText("Middle.md");
+
+  await page.route("**/api/file?*",route=>route.request().method()==="PUT"?route.abort():route.continue());
+  const editor = page.locator(".cm-content");
+  await editor.click();
+  await page.keyboard.insertText("Unsaved draft");
+  await tree.getByTitle("Right.md",{exact:true}).click();
+  await tab("Right").click({button:"right"});
+  await page.getByRole("menuitem",{name:"Close All",exact:true}).click();
+  await expect(tabs).toHaveText(["Middle.md"]);
+  await expect(editor).toContainText("Unsaved draft");
+  await expect(page.getByText("One tab was left open because edits could not be saved.")).toBeVisible();
+  expect(readFileSync(join(root,"Middle.md"),"utf8")).toBe("# Middle\n");
+
+  await page.unroute("**/api/file?*");
+  await tab("Middle").click({button:"right"});
+  await page.getByRole("menuitem",{name:"Close All",exact:true}).click();
+  await expect(tabs).toHaveCount(0);
+  expect(readFileSync(join(root,"Middle.md"),"utf8")).toContain("Unsaved draft");
+});
+
 test("dragging at the explorer edge scrolls to an offscreen folder", async ({page}) => {
   mkdirSync(join(root,"00 Source"));
   writeFileSync(join(root,"00 Source","Keep.md"),"# Keep\n");

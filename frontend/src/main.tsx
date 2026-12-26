@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDown, ArrowUp, Check, CircleUserRound, Download, ExternalLink, Files, GitBranch, Layers, Maximize, Minimize,
@@ -74,16 +74,75 @@ function Attachment({path}:{path:string}) {
   return /\.pdf$/i.test(path) ? <iframe className="vault-pdf" title={path} src={url}/> :
     <div className="vault-image"><img alt={path} src={url}/></div>;
 }
-function Tab({path,selected,open,close}:{
-  path:string;selected:boolean;open:()=>void;close:()=>void;
+type TabMenu = {path:string; opener:HTMLButtonElement; x:number; y:number};
+type CloseScope = "all" | "left" | "right";
+
+function Tab({path,selected,open,close,onMenu}:{
+  path:string;selected:boolean;open:()=>void;close:()=>void;onMenu:(menu:TabMenu)=>void;
 }) {
   const doc = buffer(path);
   useSyncExternalStore(doc.subscribe, doc.snapshot);
-  return <div className="vault-tab" data-active={selected}>
-    <button title={path} aria-current={selected ? "page" : undefined} onClick={open}>
+  function keyboardMenu(opener:HTMLButtonElement) {
+    const {left,bottom} = opener.getBoundingClientRect();
+    onMenu({path,opener,x:left,y:bottom});
+  }
+  return <div className="vault-tab" data-active={selected}
+    onContextMenu={event=>{
+      event.preventDefault();
+      const opener = event.currentTarget.querySelector("button");
+      if (!opener) return;
+      if (event.clientX || event.clientY) onMenu({path,opener,x:event.clientX,y:event.clientY});
+      else keyboardMenu(opener);
+    }}>
+    <button title={path} aria-current={selected ? "page" : undefined} aria-haspopup="menu" onClick={open}
+      onKeyDown={event=>{
+        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+          event.preventDefault();
+          keyboardMenu(event.currentTarget);
+        }
+      }}>
       <FileIcon path={path}/><span>{leaf(path)}</span>{doc.dirty && <b>•</b>}
     </button>
     <button aria-label={`Close ${path}`} onClick={close}><X size={14}/></button>
+  </div>;
+}
+
+function TabActions({menu,hasLeft,hasRight,dismiss,run}:{
+  menu:TabMenu;hasLeft:boolean;hasRight:boolean;dismiss:()=>void;run:(scope:CloseScope)=>void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(()=>{
+    const panel = ref.current;
+    if (!panel) return;
+    const {width,height} = panel.getBoundingClientRect();
+    panel.style.left = `${Math.max(4,Math.min(menu.x,innerWidth-width-4))}px`;
+    panel.style.top = `${Math.max(4,Math.min(menu.y,innerHeight-height-4))}px`;
+    panel.querySelector("button")?.focus({preventScroll:true});
+    const outside = (event:PointerEvent) => {
+      if (event.target instanceof Node && !panel.contains(event.target)) dismiss();
+    };
+    document.addEventListener("pointerdown",outside,true);
+    return ()=>document.removeEventListener("pointerdown",outside,true);
+  },[menu,dismiss]);
+  return <div className="pkm-tree-menu" ref={ref} role="menu" aria-label={`Tab actions for ${menu.path}`}
+    onBlur={event=>{if (!event.currentTarget.contains(event.relatedTarget)) dismiss();}}
+    onKeyDown={event=>{
+      if (event.key === "Escape" || event.key === "Tab") {
+        if (event.key === "Escape") event.preventDefault();
+        menu.opener.focus({preventScroll:true});
+        dismiss();
+      } else if (["ArrowDown","ArrowUp","Home","End"].includes(event.key)) {
+        event.preventDefault();
+        const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length-1
+          : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        items[next]?.focus();
+      }
+    }}>
+    <button type="button" role="menuitem" tabIndex={-1} onClick={()=>run("all")}>Close All</button>
+    <button type="button" role="menuitem" tabIndex={-1} disabled={!hasLeft} onClick={()=>run("left")}>Close Tabs to the Left</button>
+    <button type="button" role="menuitem" tabIndex={-1} disabled={!hasRight} onClick={()=>run("right")}>Close Tabs to the Right</button>
   </div>;
 }
 
@@ -118,8 +177,12 @@ function Errors({doc,reload}:{doc:DocumentBuffer;reload:()=>void}) {
 }
 
 function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
-  const [tabs,setTabs] = useState<string[]>(()=>dedicated ? [] : readPref("tabs",[]));
-  const [path,setPath] = useState(()=>dedicated ? diagram : readPref("active",""));
+  const [{tabs,path},setTabState] = useState(()=>({
+    tabs:dedicated ? [] : readPref<string[]>("tabs",[]),
+    path:dedicated ? diagram : readPref("active",""),
+  }));
+  const [tabMenu,setTabMenu] = useState<TabMenu | null>(null);
+  const dismissTabMenu = useCallback(()=>setTabMenu(null),[]);
   const [dark,setDark] = useState(()=>readPref("dark",matchMedia("(prefers-color-scheme: dark)").matches));
   const [width,setWidth] = useState(()=>readPref("width",290));
   const [sidebar,setSidebar] = useState(()=>!mobile.matches && readPref("sidebar",true));
@@ -142,8 +205,7 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
   },[doc]);
   const open = useCallback((target:string)=>{
     if (dedicated) return;
-    setTabs(old => old.includes(target) ? old : [...old,target]);
-    setPath(target);
+    setTabState(old=>({tabs:old.tabs.includes(target) ? old.tabs : [...old.tabs,target],path:target}));
     setSearch(false);
     if (mobile.matches) setSidebar(false);
   },[]);
@@ -187,13 +249,28 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
       document.removeEventListener("visibilitychange",visibility);
     };
   },[doc,refresh,minimal]);
-  async function close(target:string) {
-    try { await buffer(target).flush(); }
-    catch { open(target); return; }
-    const next = tabs.filter(t=>t!==target);
-    if (target===path) setPath(next.at(-1) || "");
-    setTabs(next);
-    buffers.delete(target);
+  async function close(targets:string[], anchor?:string) {
+    const results = await Promise.all(targets.map(async target=>{
+      const doc = buffer(target);
+      return {target,doc,saved:await doc.flush().then(()=>true,()=>false)};
+    }));
+    const closed = new Set<string>();
+    const blocked:string[] = [];
+    for (const {target,doc,saved} of results) {
+      if (buffers.get(target) !== doc) continue;
+      if (!saved || doc.dirty) blocked.push(target);
+      else {
+        closed.add(target);
+        buffers.delete(target);
+      }
+    }
+    if (blocked.length) setNotice(`${blocked.length === 1 ? "One tab was" : `${blocked.length} tabs were`} left open because edits could not be saved.`);
+    setTabState(current=>{
+      const next = current.tabs.filter(t=>!closed.has(t));
+      const fallback = blocked.find(t=>next.includes(t))
+        ?? (anchor && next.includes(anchor) ? anchor : next.at(-1)) ?? "";
+      return {tabs:next,path:closed.has(current.path) ? fallback : current.path};
+    });
   }
   function move(from:string,to:string|null) {
     const replace = (p:string) => {
@@ -203,8 +280,9 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
       return to ? to + p.slice(from.length) : "";
     };
     const next = [...new Set(tabs.map(replace).filter(Boolean))];
-    setTabs(next); setPath(replace(path) || next.at(-1) || "");
+    setTabState({tabs:next,path:replace(path) || next.at(-1) || ""});
   }
+  const menuIndex = tabMenu ? tabs.indexOf(tabMenu.path) : -1;
   const Editor = drawing ? Drawing : Markdown;
   return <div className="vault-shell">
     {!minimal && sidebar && <>
@@ -228,10 +306,18 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     <main className="vault-main">
       {!minimal && <div className="vault-tabs">
         {!sidebar && <button title="Open sidebar" onClick={()=>setSidebar(true)}><PanelLeft/></button>}
-        <div className="vault-strip">{tabs.map(t=><Tab key={t} path={t} selected={t===path} open={()=>open(t)} close={()=>void close(t)}/>)}</div>
+        <div className="vault-strip" data-open-file-drop>{tabs.map(t=><Tab key={t} path={t} selected={t===path}
+          open={()=>open(t)} close={()=>void close([t])} onMenu={setTabMenu}/>)}</div>
          {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
          <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
       </div>}
+      {!minimal && tabMenu && menuIndex >= 0 && <TabActions menu={tabMenu}
+        hasLeft={menuIndex > 0} hasRight={menuIndex < tabs.length-1} dismiss={dismissTabMenu} run={scope=>{
+          tabMenu.opener.focus({preventScroll:true});
+          dismissTabMenu();
+          void close(scope === "left" ? tabs.slice(0,menuIndex)
+            : scope === "right" ? tabs.slice(menuIndex+1) : tabs,tabMenu.path);
+        }}/>}
       {path && <div className="vault-line">
         <FileIcon path={path}/><span title={path}>{path}</span>
         {editable(path) && <button className="vault-status" onClick={doc.autosave} title="Save (Ctrl or Cmd + S)">

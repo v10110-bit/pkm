@@ -49,6 +49,8 @@ button:disabled { cursor: default }
 .vault-switch button[aria-pressed=true] { background:var(--hover); color:var(--accent) }
 .vault-tabs { height:var(--workspace-header-height); background:var(--panel); border-bottom:1px solid var(--border); padding-right:8px }
 .vault-strip { flex:1; overflow:auto; height:100%; min-width:0; scrollbar-width:none; gap:0 }
+.vault-shell:has([data-dragging-file=true]) .vault-strip { outline:2px solid var(--accent); outline-offset:-2px }
+.pkm-tree-menu button:disabled { opacity:.5; background:transparent }
 .vault-tab { height:100%; gap:0; padding:0 6px; border-right:1px solid var(--border) }
 .vault-tab button:first-child { min-width:0 }
 .vault-tab button:last-child svg { width:13px; height:13px }
