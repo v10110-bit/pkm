@@ -53,8 +53,13 @@ import/export feature or dependency on its storage or credentials.
 - Save automatically to disk after 1–2 seconds idle, or immediately with
   Ctrl/Cmd+S. Distinguish unsaved, saving, saved, failed, externally changed
   and conflicted. Never replace a dirty buffer on refresh or stale save.
-- Browse changed/untracked/deleted files, conflicts and known
-  ahead/behind state. Select files, supply a message and commit. Pull
+- Browse changed/untracked/deleted files, open their diffs as workspace tabs,
+  and see known ahead/behind state. Select files, use or edit the default
+  message, and commit with or without pushing. Restore one reviewed,
+  unstaged tracked file to its last committed version with inline confirmation.
+  Delete one reviewed untracked file with inline confirmation.
+  Preview paths with different changes
+  on both branches before confirming a sync in the Git tab. Pull
   takes the upstream version of overlapping files; Push takes the local
   committed version. Both preserve one-sided changes and both histories,
   without merging file contents or forcing a push.

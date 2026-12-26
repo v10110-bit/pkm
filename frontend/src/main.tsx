@@ -7,6 +7,7 @@ import {
 import { Account, AuthGate } from "./Auth";
 import { Explorer, FileIcon, QuickSearch } from "./Explorer";
 import { GitPanel } from "./GitPanel";
+import { GitDiffReview } from "./GitDiffReview";
 import { useDrawingSync } from "./drawingSync";
 import { changed, DocumentBuffer, editable, fileUrl, isDrawing, problem, readPref, remember } from "./documents";
 import { placeTab, tabDropAt, type TabDrop } from "./tabPlacement";
@@ -20,7 +21,12 @@ const dedicated = location.pathname === "/diagram";
 const diagram = new URLSearchParams(location.search).get("path") || "";
 const mobile = matchMedia("(max-width: 760px)");
 const leaf = (path: string) => path.split("/").at(-1)!;
+// Vault paths are relative; this prefix reserves a tab identity, not a file path.
+const diffPrefix = "/diff/";
+const diffFile = (tab:string) => tab.startsWith(diffPrefix) ? tab.slice(diffPrefix.length) : "";
+const tabTitle = (tab:string) => diffFile(tab) ? `Diff: ${diffFile(tab)}` : tab;
 const buffers = new Map<string, DocumentBuffer>();
+const hasUnsavedChanges = (path:string) => buffers.get(path)?.dirty ?? false;
 function buffer(path: string) {
   let doc = buffers.get(path);
   if (!doc) { doc = new DocumentBuffer(path); buffers.set(path, doc); }
@@ -83,7 +89,8 @@ function Tab({path,selected,open,close,onMenu,dropSide,onShift}:{
   path:string;selected:boolean;open:()=>void;close:()=>void;onMenu:(menu:TabMenu)=>void;
   dropSide?:TabDrop["side"];onShift:(after:boolean)=>void;
 }) {
-  const doc = buffer(path);
+  const diff = diffFile(path);
+  const doc = buffer(diff ? "" : path);
   useSyncExternalStore(doc.subscribe, doc.snapshot);
   function keyboardMenu(opener:HTMLButtonElement) {
     const {left,bottom} = opener.getBoundingClientRect();
@@ -97,7 +104,7 @@ function Tab({path,selected,open,close,onMenu,dropSide,onShift}:{
       if (event.clientX || event.clientY) onMenu({path,opener,x:event.clientX,y:event.clientY});
       else keyboardMenu(opener);
     }}>
-    <button title={path} draggable aria-current={selected ? "page" : undefined} aria-haspopup="menu" onClick={open}
+    <button title={tabTitle(path)} draggable aria-current={selected ? "page" : undefined} aria-haspopup="menu" onClick={open}
       aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight"
       onKeyDown={event=>{
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
@@ -108,9 +115,9 @@ function Tab({path,selected,open,close,onMenu,dropSide,onShift}:{
           onShift(event.key === "ArrowRight");
         }
       }}>
-      <FileIcon path={path}/><span>{leaf(path)}</span>{doc.dirty && <b>•</b>}
+      <FileIcon path={diff || path}/><span>{diff ? `Diff: ${leaf(diff)}` : leaf(path)}</span>{doc.dirty && <b>•</b>}
     </button>
-    <button aria-label={`Close ${path}`} onClick={close}><X size={14}/></button>
+    <button aria-label={`Close ${tabTitle(path)}`} onClick={close}><X size={14}/></button>
   </div>;
 }
 
@@ -180,7 +187,7 @@ function TabActions({menu,hasLeft,hasRight,dismiss,run}:{
     document.addEventListener("pointerdown",outside,true);
     return ()=>document.removeEventListener("pointerdown",outside,true);
   },[menu,dismiss]);
-  return <div className="pkm-tree-menu" ref={ref} role="menu" aria-label={`Tab actions for ${menu.path}`}
+  return <div className="pkm-tree-menu" ref={ref} role="menu" aria-label={`Tab actions for ${tabTitle(menu.path)}`}
     onBlur={event=>{if (!event.currentTarget.contains(event.relatedTarget)) dismiss();}}
     onKeyDown={event=>{
       if (event.key === "Escape" || event.key === "Tab") {
@@ -233,7 +240,7 @@ function Errors({doc,reload}:{doc:DocumentBuffer;reload:()=>void}) {
 }
 
 function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
-  const [{tabs,path},setTabState] = useState(()=>({
+  const [{tabs,path:activeTab},setTabState] = useState(()=>({
     tabs:dedicated ? [] : readPref<string[]>("tabs",[]),
     path:dedicated ? diagram : readPref("active",""),
   }));
@@ -249,9 +256,11 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
   const [full,setFull] = useState(false);
   const [epoch,setEpoch] = useState(0);
   const [notice,setNotice] = useState("");
-  const doc = buffer(path);
+  const reviewPath = dedicated ? "" : diffFile(activeTab);
+  const path = reviewPath || activeTab;
+  const doc = buffer(reviewPath ? "" : path);
   useSyncExternalStore(doc.subscribe,doc.snapshot);
-  const drawing = isDrawing(path);
+  const drawing = !reviewPath && isDrawing(path);
   const sync = useDrawingSync(doc);
   const drawingWindow = drawing && dedicated;
   const minimal = full || dedicated;
@@ -270,10 +279,10 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     if (mobile.matches) setSidebar(false);
   },[]);
   useEffect(()=>{
-    if (!dedicated) { remember("tabs",tabs); remember("active",path); }
-    document.title = path ? `${leaf(path)} · PKM` : "PKM";
+    if (!dedicated) { remember("tabs",tabs); remember("active",activeTab); }
+    document.title = path ? `${reviewPath ? "Diff: " : ""}${leaf(path)} · PKM` : "PKM";
     document.querySelector(".vault-tab[data-active=true]")?.scrollIntoView({block:"nearest",inline:"nearest"});
-  },[tabs,path]);
+  },[tabs,activeTab,path,reviewPath]);
   useEffect(()=>{
     remember("dark",dark); remember("width",width);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -310,11 +319,11 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     };
   },[doc,refresh,minimal]);
   async function close(targets:string[], anchor?:string) {
-    const results = await Promise.all(targets.map(async target=>{
+    const results = await Promise.all(targets.filter(target=>!diffFile(target)).map(async target=>{
       const doc = buffer(target);
       return {target,doc,saved:await doc.flush().then(()=>true,()=>false)};
     }));
-    const closed = new Set<string>();
+    const closed = new Set(targets.filter(diffFile));
     const blocked:string[] = [];
     for (const {target,doc,saved} of results) {
       if (buffers.get(target) !== doc) continue;
@@ -347,18 +356,29 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
       return to ? to + p.slice(from.length) : "";
     };
     const next = [...new Set(tabs.map(replace).filter(Boolean))];
-    setTabState({tabs:next,path:replace(path) || next.at(-1) || ""});
+    setTabState({tabs:next,path:replace(activeTab) || next.at(-1) || ""});
+  }
+  function gitChange(deletedPath?:string) {
+    if (deletedPath && !hasUnsavedChanges(deletedPath)) {
+      buffers.delete(deletedPath);
+      setTabState(current=>{
+        const tabs = current.tabs.filter(tab=>tab!==deletedPath);
+        return {tabs,path:current.path===deletedPath ? tabs.at(-1) || "" : current.path};
+      });
+    }
+    refresh();
   }
   const menuIndex = tabMenu ? tabs.indexOf(tabMenu.path) : -1;
   const Editor = drawing ? Drawing : Markdown;
   return <div className="vault-shell">
-    {!minimal && sidebar && <>
-      <button className="vault-scrim" aria-label="Close sidebar" onClick={()=>setSidebar(false)}/>
-      <aside className="vault-side" style={{width}}>
+    {!minimal && <>
+      {sidebar && <button className="vault-scrim" aria-label="Close sidebar" onClick={()=>setSidebar(false)}/>}
+      <aside className="vault-side" style={{width}} hidden={!sidebar}>
         <Explorer active={path} onOpen={open} onTabDrop={open} onTabHover={next=>{
           setSidebarHint(current=>current?.path === next?.path && current?.side === next?.side ? current : next);
         }} beforeAction={flushAll} onMove={move} refresh={epoch}
-          alternatePanel={git ? <GitPanel beforeAction={flushAll} onChange={refresh}/> : undefined}
+          alternatePanel={git ? <GitPanel beforeAction={flushAll} onChange={gitChange}
+            hasUnsavedChanges={hasUnsavedChanges} onReview={target=>open(diffPrefix+target)}/> : undefined}
           header={newButton => <div className="vault-brand"><Layers size={19}/><strong>PKM</strong>
             {newButton}
             <button type="button" aria-label="Search" title="Search (Ctrl or Cmd + K)" onClick={()=>setSearch(true)}><Search/></button>
@@ -375,7 +395,7 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
     <main className="vault-main">
       {!minimal && <div className="vault-tabs">
         {!sidebar && <button title="Open sidebar" onClick={()=>setSidebar(true)}><PanelLeft/></button>}
-        <TabStrip tabs={tabs} active={path} open={open} close={t=>void close([t])}
+        <TabStrip tabs={tabs} active={activeTab} open={open} close={t=>void close([t])}
           onMenu={setTabMenu} reorder={reorder} sidebarHint={sidebarHint}/>
          {ownerAccess && <button title="Account" onClick={()=>setAccount(true)}><CircleUserRound/></button>}
          <button title="Toggle theme" onClick={()=>setDark(!dark)}>{dark ? <Sun/> : <Moon/>}</button>
@@ -387,7 +407,7 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
           void close(scope === "left" ? tabs.slice(0,menuIndex)
             : scope === "right" ? tabs.slice(menuIndex+1) : tabs,tabMenu.path);
         }}/>}
-      {path && <div className="vault-line">
+      {path && !reviewPath && <div className="vault-line">
         <FileIcon path={path}/><span title={path}>{path}</span>
         {editable(path) && <button className="vault-status" onClick={doc.autosave} title="Save (Ctrl or Cmd + S)">
           {doc.status==="Saved" && <Check size={14}/>} {doc.status}
@@ -430,7 +450,8 @@ function Workspace({ ownerAccess }: { ownerAccess: boolean }) {
         <Layers size={34}/><h1>{dedicated?"Missing diagram path":"Open a document"}</h1>
         {!dedicated && <><p>Choose a file from the sidebar or search your vault.</p>
         <button onClick={()=>setSearch(true)}><Search/> Find a file <kbd>Ctrl K</kbd></button></>}
-      </div> : dedicated && !drawing ? <p>Expected a diagram path.</p> :
+      </div> : reviewPath ? <GitDiffReview key={reviewPath} path={reviewPath} hasUnsavedChanges={hasUnsavedChanges} onChange={gitChange}/> :
+      dedicated && !drawing ? <p>Expected a diagram path.</p> :
       editable(path) ? doc.revision && <EditorBoundary key={`${path}:${doc.loadId}`} doc={doc}>
         <Suspense fallback={<p>Loading editor…</p>}>
           <Editor path={path} value={doc.value} onChange={doc.edit} onOpen={open} dark={dark}/>

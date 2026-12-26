@@ -45,10 +45,24 @@ Right-click an item, or press and hold on touch, for **Rename** and
 **Delete**. To move via **Rename**, change the folder in the destination
 path.
 Use the sidebar search icon or Ctrl/Cmd+K to search, Ctrl/Cmd+S to save now, and the window icon on a
-drawing to open its independent URL. In Git, browse the folder tree of
-changed files, click any row or checkbox to select that file, and enter a
-commit message. **Pull** and **Push** sync the vault by file. Changes made on
-only one branch survive. If both branches changed the same path, Pull takes
+drawing to open its independent URL. In Git, click a changed file to open its
+diff in a workspace tab. Use the checkboxes or **Select All** to choose what
+goes into the commit. The commit message defaults to **Update vault** and can
+be edited. **Commit & Push** commits the
+selection and then pushes the branch's committed changes, including any earlier
+local commits. If the commit succeeds but pushing does not, retry Push without
+creating another commit. Use **Commit** on its own to keep the result local.
+To discard uncommitted changes to one tracked file, use **Discard Changes**
+from its diff toolbar or Git row. For a deleted file, use **Restore File**.
+Both confirm inline and restore the last committed version without undoing
+a commit or changing staged files. **Delete File** permanently removes one
+reviewed untracked file from disk, with the same inline confirmation. Git
+cannot recover it. This action does not remove ignored files or managed
+drawing assets.
+
+**Pull** and **Push** sync the vault by file. The Git tab shows which paths
+changed on both branches and which version will win before applying overlaps.
+Changes made on only one branch survive. If both branches changed the same path, Pull takes
 GitHub’s entire version and Push takes the VPS’s entire committed version,
 including deletions. PKM does not merge lines within files or force-push.
 If the branches have diverged, the result records both branch tips as parents.

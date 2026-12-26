@@ -95,6 +95,401 @@ async fn selection(repo: &Repo, paths: &[&str]) -> Commit {
     }
 }
 
+async fn restore_input(repo: &Repo, path: &str) -> Restore {
+    let diff = repo.diff(path, true).await.unwrap();
+    Restore {
+        path: path.into(),
+        head: diff.head.unwrap(),
+        revision: diff.revision.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn restore_checks_out_only_the_reviewed_path_without_updating_index() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let odd = "nested/:[odd].md";
+    stdfs::create_dir(fixture.local.join("nested")).unwrap();
+    stdfs::write(fixture.local.join(odd), "committed\r\n").unwrap();
+    stdfs::set_permissions(
+        fixture.local.join(odd),
+        stdfs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    stdfs::write(
+        fixture.local.join(".gitattributes"),
+        "nested/*.md text eol=crlf\n",
+    )
+    .unwrap();
+    git(
+        &fixture.local,
+        &["--literal-pathspecs", "add", ".gitattributes", odd],
+    );
+    git(&fixture.local, &["commit", "-m", "executable"]);
+    stdfs::write(fixture.local.join("note.md"), "staged\n").unwrap();
+    git(&fixture.local, &["add", "note.md"]);
+    stdfs::write(fixture.local.join("old.md"), "draft\n").unwrap();
+    stdfs::write(fixture.local.join("untracked.md"), "untracked\n").unwrap();
+    let index = stdfs::read(fixture.local.join(".git/index")).unwrap();
+
+    stdfs::write(fixture.local.join(odd), "edited\r\n").unwrap();
+    stdfs::set_permissions(
+        fixture.local.join(odd),
+        stdfs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    repo.restore(restore_input(&repo, odd).await).await.unwrap();
+    assert_eq!(
+        stdfs::read(fixture.local.join(odd)).unwrap(),
+        b"committed\r\n"
+    );
+    assert_ne!(
+        stdfs::metadata(fixture.local.join(odd)).unwrap().mode() & 0o100,
+        0
+    );
+
+    stdfs::remove_file(fixture.local.join(odd)).unwrap();
+    stdfs::remove_dir(fixture.local.join("nested")).unwrap();
+    repo.restore(restore_input(&repo, odd).await).await.unwrap();
+    assert_eq!(
+        stdfs::read(fixture.local.join(odd)).unwrap(),
+        b"committed\r\n"
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join(".git/index")).unwrap(),
+        index
+    );
+    for (path, expected) in [
+        ("note.md", b"staged\n".as_slice()),
+        ("old.md", b"draft\n"),
+        ("untracked.md", b"untracked\n"),
+    ] {
+        assert_eq!(stdfs::read(fixture.local.join(path)).unwrap(), expected);
+    }
+    assert!(
+        !repo
+            .status()
+            .await
+            .unwrap()
+            .changes
+            .iter()
+            .any(|change| change.path.as_deref() == Some(odd))
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_stale_reviews_staged_paths_and_hidden_entries() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "note.md";
+    let file = fixture.local.join(path);
+    stdfs::write(&file, "first edit\n").unwrap();
+    let input = restore_input(&repo, path).await;
+    stdfs::write(&file, "second edit\n").unwrap();
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let input = restore_input(&repo, path).await;
+    git(
+        &fixture.local,
+        &["commit", "--allow-empty", "-m", "new HEAD"],
+    );
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let input = restore_input(&repo, path).await;
+    git(
+        &fixture.local,
+        &["update-index", "--skip-worktree", "old.md"],
+    );
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    git(
+        &fixture.local,
+        &["update-index", "--no-skip-worktree", "old.md"],
+    );
+
+    git(&fixture.local, &["add", path]);
+    stdfs::write(&file, "second edit plus worktree change\n").unwrap();
+    let index = stdfs::read(fixture.local.join(".git/index")).unwrap();
+    assert_eq!(
+        repo.restore(restore_input(&repo, path).await)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(
+        stdfs::read_to_string(&file).unwrap(),
+        "second edit plus worktree change\n"
+    );
+    stdfs::write(fixture.local.join("untracked.md"), "untracked\n").unwrap();
+    assert_eq!(
+        repo.restore(restore_input(&repo, "untracked.md").await)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join("untracked.md")).unwrap(),
+        b"untracked\n"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_path_obstructions_and_active_filters() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "note.md";
+    let file = fixture.local.join(path);
+    stdfs::remove_file(&file).unwrap();
+    let input = restore_input(&repo, path).await;
+    stdfs::create_dir(&file).unwrap();
+    stdfs::write(file.join("draft.md"), "keep\n").unwrap();
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(stdfs::read(file.join("draft.md")).unwrap(), b"keep\n");
+    stdfs::remove_file(file.join("draft.md")).unwrap();
+    stdfs::remove_dir(&file).unwrap();
+    let input = restore_input(&repo, path).await;
+    symlink(fixture.other.join(path), &file).unwrap();
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert!(stdfs::symlink_metadata(&file).unwrap().is_symlink());
+    stdfs::remove_file(&file).unwrap();
+    stdfs::write(&file, "draft\n").unwrap();
+
+    stdfs::write(fixture.local.join(".gitattributes"), "*.md filter=custom\n").unwrap();
+    let input = restore_input(&repo, path).await;
+    assert_eq!(
+        repo.restore(input).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(stdfs::read(&file).unwrap(), b"draft\n");
+}
+
+async fn delete_input(repo: &Repo, path: &str, snapshot_only: bool) -> DeleteUntracked {
+    let diff = repo.diff(path, snapshot_only).await.unwrap();
+    DeleteUntracked {
+        path: path.into(),
+        head: diff.head,
+        revision: diff.revision.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn delete_untracked_removes_only_the_reviewed_path_without_updating_index() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "nested/:[odd].md";
+    let sibling = "nested/keep.md";
+    stdfs::create_dir(fixture.local.join("nested")).unwrap();
+    for path in [path, sibling] {
+        stdfs::write(fixture.local.join(path), "same bytes\n").unwrap();
+    }
+    stdfs::write(fixture.local.join("note.md"), "staged edit\n").unwrap();
+    git(&fixture.local, &["add", "note.md"]);
+    let index = stdfs::read(fixture.local.join(".git/index")).unwrap();
+    let head = repo.head().await.unwrap();
+
+    let mut wrong_path = delete_input(&repo, path, false).await;
+    wrong_path.path = sibling.into();
+    assert_eq!(
+        repo.delete_untracked(wrong_path).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    repo.delete_untracked(delete_input(&repo, path, false).await)
+        .await
+        .unwrap();
+    assert!(!fixture.local.join(path).exists());
+    assert_eq!(
+        stdfs::read(fixture.local.join(sibling)).unwrap(),
+        b"same bytes\n"
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join("note.md")).unwrap(),
+        b"staged edit\n"
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(repo.head().await.unwrap(), head);
+}
+
+#[tokio::test]
+async fn delete_untracked_accepts_an_explicit_unborn_head_and_snapshot_only_review() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    git(root, &["init", "--initial-branch=main"]);
+    let path = "draft.md";
+    stdfs::write(root.join(path), "initial draft\n").unwrap();
+    let repo = Repo::open(root.to_owned()).await.unwrap();
+    let review = repo.diff(path, true).await.unwrap();
+    assert!(review.head.is_none() && review.unstaged.is_empty());
+    let mut body = serde_json::json!({ "path": path, "revision": review.revision });
+    assert!(serde_json::from_value::<DeleteUntracked>(body.clone()).is_err());
+    body["head"] = serde_json::Value::Null;
+    repo.delete_untracked(serde_json::from_value(body).unwrap())
+        .await
+        .unwrap();
+    let status = repo.status().await.unwrap();
+    assert!(status.head.is_none() && status.changes.is_empty());
+    assert!(!root.join(".git/index").exists());
+    assert!(!root.join(path).exists());
+}
+
+#[tokio::test]
+async fn delete_untracked_refuses_stale_bytes_and_head() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "draft.md";
+    let file = fixture.local.join(path);
+    stdfs::write(&file, "first edit\n").unwrap();
+    let review = delete_input(&repo, path, true).await;
+    stdfs::write(&file, "later edit\n").unwrap();
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let review = delete_input(&repo, path, true).await;
+    git(
+        &fixture.local,
+        &["commit", "--allow-empty", "-m", "new HEAD"],
+    );
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(stdfs::read(&file).unwrap(), b"later edit\n");
+}
+
+#[tokio::test]
+async fn delete_untracked_refuses_staged_tracked_and_ignored_paths() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "draft.md";
+    let file = fixture.local.join(path);
+    stdfs::write(&file, "draft\n").unwrap();
+    let review = delete_input(&repo, path, true).await;
+    git(&fixture.local, &["add", path]);
+    let index = stdfs::read(fixture.local.join(".git/index")).unwrap();
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        stdfs::read(fixture.local.join(".git/index")).unwrap(),
+        index
+    );
+    git(&fixture.local, &["commit", "-m", "track draft"]);
+    stdfs::write(&file, "edited draft\n").unwrap();
+    assert_eq!(
+        repo.delete_untracked(delete_input(&repo, path, true).await)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let review = delete_input(&repo, path, true).await;
+    git(&fixture.local, &["rm", "--cached", "-f", path]);
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(stdfs::read(&file).unwrap(), b"edited draft\n");
+
+    let path = "private.md";
+    let file = fixture.local.join(path);
+    stdfs::write(&file, "private draft\n").unwrap();
+    let review = delete_input(&repo, path, true).await;
+    stdfs::write(fixture.local.join(".git/info/exclude"), "/private.md\n").unwrap();
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(stdfs::read(&file).unwrap(), b"private draft\n");
+}
+
+#[tokio::test]
+async fn delete_untracked_refuses_links_directories_and_nested_repositories() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let path = "draft.md";
+    let file = fixture.local.join(path);
+    let outside = fixture.other.join("note.md");
+
+    for linked in [false, true] {
+        stdfs::write(&file, "draft\n").unwrap();
+        let review = delete_input(&repo, path, true).await;
+        stdfs::remove_file(&file).unwrap();
+        if linked {
+            stdfs::hard_link(&outside, &file).unwrap();
+        } else {
+            symlink(&outside, &file).unwrap();
+        }
+        assert_eq!(
+            repo.delete_untracked(review).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert!(stdfs::symlink_metadata(&file).is_ok());
+        stdfs::remove_file(&file).unwrap();
+    }
+    stdfs::write(&file, "draft\n").unwrap();
+    let review = delete_input(&repo, path, true).await;
+    stdfs::remove_file(&file).unwrap();
+    stdfs::create_dir(&file).unwrap();
+    stdfs::write(file.join("keep.md"), "keep\n").unwrap();
+    assert!(repo.delete_untracked(review).await.is_err());
+    assert_eq!(stdfs::read(file.join("keep.md")).unwrap(), b"keep\n");
+    assert_eq!(stdfs::read(&outside).unwrap(), b"base\n");
+
+    let nested = fixture.local.join("nested");
+    stdfs::create_dir(&nested).unwrap();
+    let path = "nested/description";
+    stdfs::write(fixture.local.join(path), "draft\n").unwrap();
+    let review = delete_input(&repo, path, true).await;
+    git(&nested, &["init", "--bare", "--initial-branch=main"]);
+    assert_eq!(
+        repo.delete_untracked(review).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(stdfs::read(fixture.local.join(path)).unwrap(), b"draft\n");
+}
+
+#[tokio::test]
+async fn delete_untracked_protects_managed_assets_case_insensitively() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let asset = save_asset(&fixture, "<svg/>");
+    stdfs::write(fixture.local.join(".PKM-ASSETS"), "reserved\n").unwrap();
+    stdfs::create_dir_all(fixture.local.join(".Pkm-Assets/subdir")).unwrap();
+    stdfs::write(fixture.local.join(".Pkm-Assets/subdir/image"), "image\n").unwrap();
+
+    for path in [&asset, ".PKM-ASSETS", ".Pkm-Assets/subdir/image"] {
+        let error = repo
+            .delete_untracked(delete_input(&repo, path, true).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("Managed drawing assets"));
+        assert!(fixture.local.join(path).is_file());
+    }
+}
+
 #[tokio::test]
 async fn unborn_branch_reviews_and_commits_only_the_selection() {
     let fixture = tempfile::tempdir().unwrap();
@@ -158,7 +553,7 @@ async fn selected_commit_move_and_odd_path_leave_other_drafts() {
     assert_eq!((state.ahead, state.behind), (Some(1), Some(0)));
     assert_eq!(state.changes.len(), 1);
     assert_eq!(state.changes[0].path.as_deref(), Some("note.md"));
-    repo.push().await.unwrap();
+    repo.push(None).await.unwrap();
     assert_ne!(git(&fixture.bare, &["rev-parse", "HEAD"]), initial_remote);
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
@@ -239,7 +634,7 @@ async fn pull_protects_local_drafts_and_keeps_unrelated_edits() {
     );
 
     stdfs::write(fixture.local.join("note.md"), "dirty\n").unwrap();
-    assert_eq!(repo.pull().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(repo.pull(None).await.unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(repo.head().await.unwrap(), head);
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
@@ -247,7 +642,7 @@ async fn pull_protects_local_drafts_and_keeps_unrelated_edits() {
     );
     git(&fixture.local, &["restore", "--", "note.md"]);
     stdfs::write(fixture.local.join("ignored.md"), "private local\n").unwrap();
-    assert_eq!(repo.pull().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(repo.pull(None).await.unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("ignored.md")).unwrap(),
         "private local\n"
@@ -257,7 +652,7 @@ async fn pull_protects_local_drafts_and_keeps_unrelated_edits() {
     git(&fixture.local, &["add", "--", "old.md"]);
     stdfs::write(fixture.local.join("old.md"), "unstaged local\n").unwrap();
     stdfs::write(fixture.local.join("untracked.md"), "keep local\n").unwrap();
-    repo.pull().await.unwrap();
+    repo.pull(None).await.unwrap();
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("ignored.md")).unwrap(),
         "upstream ignored\n"
@@ -630,11 +1025,13 @@ async fn divergent_sync_keeps_both_histories_and_uses_whole_files_from_sender() 
         git(&fixture.other, &["pull", "--ff-only"]);
         stdfs::write(fixture.local.join("note.md"), "local\nmiddle\nlast\n").unwrap();
         stdfs::write(fixture.local.join("Local.md"), "local only\n").unwrap();
+        stdfs::write(fixture.local.join("Same.md"), "both add this\n").unwrap();
         stdfs::remove_file(fixture.local.join("old.md")).unwrap();
         git(&fixture.local, &["add", "--all"]);
         git(&fixture.local, &["commit", "-m", "local"]);
         stdfs::write(fixture.other.join("note.md"), "first\nmiddle\nremote\n").unwrap();
         stdfs::write(fixture.other.join("Remote.md"), "remote only\n").unwrap();
+        stdfs::write(fixture.other.join("Same.md"), "both add this\n").unwrap();
         stdfs::write(
             fixture.other.join("old.md"),
             "remote edit of locally deleted file\n",
@@ -645,13 +1042,41 @@ async fn divergent_sync_keeps_both_histories_and_uses_whole_files_from_sender() 
         git(&fixture.other, &["push"]);
         let local = git(&fixture.local, &["rev-parse", "HEAD"]);
         let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+        let direction = if pull {
+            SyncDirection::Pull
+        } else {
+            SyncDirection::Push
+        };
+        let index = stdfs::read(fixture.local.join(".git/index")).unwrap();
+        let preview = repo.sync_preview(direction).await.unwrap();
+        assert_eq!(preview.tips.head, local.trim());
+        assert_eq!(preview.tips.upstream, remote.trim());
+        assert_eq!(
+            preview.overlaps,
+            [
+                SyncOverlap {
+                    path: "note.md".into(),
+                    deleted: false
+                },
+                SyncOverlap {
+                    path: "old.md".into(),
+                    deleted: !pull
+                },
+            ]
+        );
+        assert_eq!(
+            stdfs::read(fixture.local.join(".git/index")).unwrap(),
+            index
+        );
+        assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), local);
+        assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
         let (result, expected_note, parents) = if pull {
-            repo.pull().await.unwrap();
+            repo.pull(Some(&preview.tips)).await.unwrap();
             assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
             (&fixture.local, "first\nmiddle\nremote\n", [&local, &remote])
         } else {
             stdfs::write(fixture.local.join("note.md"), "not committed\n").unwrap();
-            repo.push().await.unwrap();
+            repo.push(Some(&preview.tips)).await.unwrap();
             assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), local);
             assert_eq!(
                 stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),
@@ -678,6 +1103,97 @@ async fn divergent_sync_keeps_both_histories_and_uses_whole_files_from_sender() 
 }
 
 #[tokio::test]
+async fn sync_guards_reject_stale_local_or_fetched_upstream_tips() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    let initial = repo.sync_preview(SyncDirection::Pull).await.unwrap();
+    assert!(initial.overlaps.is_empty());
+    git(
+        &fixture.local,
+        &["commit", "--allow-empty", "-m", "new local HEAD"],
+    );
+    assert_eq!(
+        repo.push(Some(&initial.tips)).await.unwrap_err().0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        git(&fixture.bare, &["rev-parse", "HEAD"]).trim(),
+        initial.tips.upstream
+    );
+    let preview = repo.sync_preview(SyncDirection::Push).await.unwrap();
+    assert!(preview.overlaps.is_empty());
+    stdfs::write(fixture.other.join("note.md"), "new remote contents\n").unwrap();
+    git(&fixture.other, &["commit", "-am", "new remote HEAD"]);
+    git(&fixture.other, &["push"]);
+    let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
+    for result in [
+        repo.pull(Some(&preview.tips)).await,
+        repo.push(Some(&preview.tips)).await,
+    ] {
+        assert_eq!(result.unwrap_err().0, StatusCode::PRECONDITION_FAILED);
+    }
+    assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
+    assert_eq!(git(&fixture.local, &["rev-parse", "origin/main"]), remote);
+    assert_eq!(repo.head().await.unwrap().unwrap(), preview.tips.head);
+    assert_eq!(
+        stdfs::read(fixture.local.join("note.md")).unwrap(),
+        b"base\n"
+    );
+}
+
+#[test]
+fn sync_guard_requires_a_pair_of_full_object_ids() {
+    let head = "a".repeat(40);
+    for query in [
+        SyncQuery {
+            head: None,
+            upstream: Some(head.clone()),
+        },
+        SyncQuery {
+            head: Some(head.clone()),
+            upstream: None,
+        },
+        SyncQuery {
+            head: Some(head),
+            upstream: Some("main".into()),
+        },
+    ] {
+        assert_eq!(query.into_guard().err().unwrap().0, StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        SyncQuery {
+            head: None,
+            upstream: None
+        }
+        .into_guard()
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn sync_preview_refuses_too_many_overlapping_paths() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo().await;
+    for (root, content) in [(&fixture.local, b"local"), (&fixture.other, b"other")] {
+        for i in 0..=MAX_SYNC_OVERLAPS {
+            stdfs::write(root.join(format!("overlap-{i}.md")), content).unwrap();
+        }
+        git(root, &["add", "--all"]);
+        git(root, &["commit", "-m", "many overlaps"]);
+    }
+    git(&fixture.other, &["push"]);
+    assert_eq!(
+        repo.sync_preview(SyncDirection::Pull)
+            .await
+            .err()
+            .unwrap()
+            .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
 async fn push_when_only_remote_is_ahead_keeps_remote_tip() {
     let fixture = Fixture::new();
     let repo = fixture.repo().await;
@@ -685,9 +1201,9 @@ async fn push_when_only_remote_is_ahead_keeps_remote_tip() {
     git(&fixture.other, &["commit", "-am", "remote"]);
     git(&fixture.other, &["push"]);
     let remote = git(&fixture.bare, &["rev-parse", "HEAD"]);
-    repo.push().await.unwrap();
+    repo.push(None).await.unwrap();
     assert_eq!(git(&fixture.bare, &["rev-parse", "HEAD"]), remote);
-    repo.pull().await.unwrap();
+    repo.pull(None).await.unwrap();
     assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), remote);
 }
 
@@ -733,8 +1249,8 @@ async fn unfinished_merge_still_blocks_pull_and_push() {
     let review = repo.diff("note.md", false).await.unwrap();
     assert!(review.revision.is_none());
     assert!(review.unstaged.contains("<<<<<<<"));
-    assert!(repo.pull().await.unwrap_err().1.contains("unfinished"));
-    assert!(repo.push().await.unwrap_err().1.contains("unfinished"));
+    assert!(repo.pull(None).await.unwrap_err().1.contains("unfinished"));
+    assert!(repo.push(None).await.unwrap_err().1.contains("unfinished"));
 }
 
 #[tokio::test]
@@ -744,8 +1260,8 @@ async fn pull_does_not_touch_the_checkout_if_fetch_fails() {
     let head = repo.head().await.unwrap();
     git(&fixture.bare, &["update-ref", "-d", "refs/heads/main"]);
     stdfs::write(fixture.local.join("note.md"), "keep this edit\n").unwrap();
-    assert_eq!(repo.pull().await.unwrap_err().0, StatusCode::CONFLICT);
-    assert_eq!(repo.push().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(repo.pull(None).await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(repo.push(None).await.unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(repo.head().await.unwrap(), head);
     assert_eq!(
         stdfs::read_to_string(fixture.local.join("note.md")).unwrap(),

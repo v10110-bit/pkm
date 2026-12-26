@@ -32,6 +32,7 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(55);
 // GitHub rejects individual files above 100 MiB without LFS.
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 const MAX_SELECTION: usize = 64;
+const MAX_SYNC_OVERLAPS: usize = 512;
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -42,10 +43,22 @@ pub fn routes() -> Router<App> {
             post(commit).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
+            "/git/restore",
+            post(restore).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/git/delete-untracked",
+            post(delete_untracked).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/git/publish-drawing",
             post(publish_drawing).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/git/fetch", post(fetch))
+        .route(
+            "/git/sync-preview",
+            post(sync_preview).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/git/pull", post(pull))
         .route("/git/push", post(push))
 }
@@ -110,6 +123,28 @@ async fn commit(State(app): State<App>, Json(input): Json<Commit>) -> Result<Jso
     .await
 }
 
+async fn restore(
+    State(app): State<App>,
+    Json(input): Json<Restore>,
+) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.restore(input).await?;
+        repo.status().await
+    })
+    .await
+}
+
+async fn delete_untracked(
+    State(app): State<App>,
+    Json(input): Json<DeleteUntracked>,
+) -> Result<Json<Status>, Error> {
+    locked(app.root, app.lock, false, |repo| async move {
+        repo.delete_untracked(input).await?;
+        repo.status().await
+    })
+    .await
+}
+
 async fn publish_drawing(
     State(app): State<App>,
     Json(input): Json<DrawingRevision>,
@@ -129,17 +164,35 @@ async fn fetch(State(app): State<App>) -> Result<Json<Status>, Error> {
     .await
 }
 
-async fn pull(State(app): State<App>) -> Result<Json<Status>, Error> {
+async fn sync_preview(
+    State(app): State<App>,
+    Json(input): Json<SyncPreviewInput>,
+) -> Result<Json<SyncPreview>, Error> {
+    locked(app.root, app.lock, false, move |repo| async move {
+        repo.sync_preview(input.direction).await
+    })
+    .await
+}
+
+async fn pull(
+    State(app): State<App>,
+    Query(query): Query<SyncQuery>,
+) -> Result<Json<Status>, Error> {
+    let guard = query.into_guard()?;
     locked(app.root, app.lock, false, |repo| async move {
-        repo.pull().await?;
+        repo.pull(guard.as_ref()).await?;
         repo.status().await
     })
     .await
 }
 
-async fn push(State(app): State<App>) -> Result<Json<Status>, Error> {
+async fn push(
+    State(app): State<App>,
+    Query(query): Query<SyncQuery>,
+) -> Result<Json<Status>, Error> {
+    let guard = query.into_guard()?;
     locked(app.root, app.lock, false, |repo| async move {
-        repo.push().await?;
+        repo.push(guard.as_ref()).await?;
         repo.status().await
     })
     .await
@@ -229,6 +282,91 @@ struct Commit {
 struct Selection {
     path: String,
     revision: String,
+}
+
+#[derive(Deserialize)]
+struct Restore {
+    path: String,
+    head: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteUntracked {
+    path: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    head: Option<String>,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct SyncPreviewInput {
+    direction: SyncDirection,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SyncDirection {
+    Pull,
+    Push,
+}
+
+impl SyncDirection {
+    fn missing_history(self) -> &'static str {
+        match self {
+            Self::Pull => {
+                "Pull requires existing history. Clone the configured remote to start from its history."
+            }
+            Self::Push => "Create an initial commit before pushing.",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    head: Option<String>,
+    upstream: Option<String>,
+}
+
+impl SyncQuery {
+    fn into_guard(self) -> Result<Option<SyncTips>, Error> {
+        match (self.head, self.upstream) {
+            (None, None) => Ok(None),
+            (Some(head), Some(upstream)) if valid_oid(&head) && valid_oid(&upstream) => {
+                Ok(Some(SyncTips { head, upstream }))
+            }
+            _ => Err(bad_request(
+                "Supply both HEAD and upstream as full Git object IDs.",
+            )),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct SyncTips {
+    head: String,
+    upstream: String,
+}
+
+#[derive(Serialize)]
+struct SyncPreview {
+    #[serde(flatten)]
+    tips: SyncTips,
+    overlaps: Vec<SyncOverlap>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct SyncOverlap {
+    path: String,
+    deleted: bool,
+}
+
+enum SyncPlan {
+    Existing(String),
+    Merge {
+        files: BTreeMap<String, String>,
+        overlaps: Vec<SyncOverlap>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -559,22 +697,36 @@ impl Repo {
     // The operator owns the dedicated checkout; mutations are serialized with the
     // workspace lock, and no shell/editor is permitted to write it while running.
     async fn file_metadata(&self, path: &str) -> Result<Option<std::fs::Metadata>, Error> {
+        Ok(self.inspect_path(path).await?.1)
+    }
+
+    // Returns the first absent component so a deleted path can be recreated
+    // without replacing anything else, even when its parent is missing.
+    async fn inspect_path(
+        &self,
+        path: &str,
+    ) -> Result<(PathBuf, Option<std::fs::Metadata>), Error> {
         let mut current = self.root.clone();
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
             current.push(part);
             let metadata = match fs::symlink_metadata(&current).await {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok((current, None)),
                 Err(_) => return Err(unsupported_path()),
             };
             if parts.peek().is_none() {
                 if metadata.is_file() && metadata.nlink() == 1 {
-                    return Ok(Some(metadata));
+                    return Ok((current, Some(metadata)));
                 }
                 return Err(unsupported_path());
             }
-            if !metadata.is_dir() || exists(&current.join(".git")).await? {
+            if !metadata.is_dir()
+                || exists(&current.join(".git")).await?
+                || (exists(&current.join("HEAD")).await?
+                    && exists(&current.join("objects")).await?
+                    && exists(&current.join("refs")).await?)
+            {
                 return Err(unsupported_path());
             }
         }
@@ -594,6 +746,11 @@ impl Repo {
             change.index_executable.into(),
         ]);
         digest.update(change.index_oid.as_bytes());
+        // Identical untracked files must still have distinct review tokens.
+        if change.index == '?' {
+            digest.update(path.as_bytes());
+            digest.update([0]);
+        }
         let file = if let Some(metadata) = metadata {
             check_file_size(metadata.len())?;
             digest.update(metadata.mode().to_le_bytes());
@@ -652,18 +809,196 @@ impl Repo {
     }
 
     async fn hash_file(&self, path: &str) -> Result<String, Error> {
+        self.hash_worktree_file(path, Path::new(&format!("./{path}")))
+            .await
+    }
+
+    async fn hash_worktree_file(&self, path: &str, file: &Path) -> Result<String, Error> {
         object_id(
             self.local(
                 [
-                    "hash-object",
-                    &format!("--path={path}"),
-                    "--",
-                    &format!("./{path}"),
+                    OsStr::new("hash-object"),
+                    OsStr::new(&format!("--path={path}")),
+                    OsStr::new("--"),
+                    file.as_os_str(),
                 ],
                 "Could not read the Git-formatted file contents.",
             )
             .await?,
         )
+    }
+
+    async fn restore(&self, input: Restore) -> Result<(), Error> {
+        let Restore {
+            path,
+            head,
+            revision,
+        } = input;
+        check_path(&path)?;
+        let state = self.status().await?;
+        state.ready()?;
+        self.verify_index_flags().await?;
+        if state.head.as_deref() != Some(&head) {
+            return Err(stale(
+                "HEAD changed since review. Refresh and review the path again.",
+            ));
+        }
+        let change = state
+            .changes
+            .iter()
+            .find(|change| change.path.as_deref() == Some(path.as_str()))
+            .ok_or_else(|| stale("That path is no longer changed. Refresh Git status."))?;
+        if !change.regular || change.index != '.' || !matches!(change.worktree, 'M' | 'D') {
+            return Err(conflict(
+                "Only unstaged changes to regular tracked files can be restored.",
+            ));
+        }
+        let (destination, metadata) = self.inspect_path(&path).await?;
+        if metadata.is_some() != (change.worktree == 'M')
+            || self
+                .review(&path, change, metadata.as_ref())
+                .await?
+                .revision
+                != revision
+        {
+            return Err(stale(
+                "The file changed since review. Refresh and review it again.",
+            ));
+        }
+        let entry = self
+            .committed_file(&path, &head)
+            .await?
+            .ok_or_else(|| conflict("Git is not tracking this file in HEAD."))?;
+        if entry.oid != change.index_oid || entry.executable != change.index_executable {
+            return Err(conflict("The index differs from HEAD for this path."));
+        }
+        self.restore_attributes(&path).await?;
+        let size = self
+            .local(
+                ["cat-file", "-s", &entry.oid],
+                "Could not read the committed file size.",
+            )
+            .await?;
+        check_file_size(
+            std::str::from_utf8(&size)
+                .ok()
+                .and_then(|size| size.trim_end().parse().ok())
+                .ok_or_else(output_error)?,
+        )?;
+
+        // Check out the exact index entry, already verified against HEAD, into
+        // scratch space. Without --index Git does not refresh the live index.
+        // Do not replace the live file until the new bytes are ready.
+        let scratch = tempfile::Builder::new()
+            .prefix(".pkm-tmp-")
+            .tempdir_in(destination.parent().ok_or_else(unsupported_path)?)?;
+        let mut prefix = OsStr::new("--prefix=").to_os_string();
+        prefix.push(scratch.path());
+        prefix.push("/");
+        self.local(
+            [
+                OsStr::new("checkout-index"),
+                &prefix,
+                OsStr::new("--"),
+                OsStr::new(&path),
+            ],
+            "Git could not prepare the restored file.",
+        )
+        .await?;
+        let prepared = scratch.path().join(&path);
+        check_file_size(fs::metadata(&prepared).await?.len())?;
+        if self.hash_worktree_file(&path, &prepared).await? != entry.oid {
+            return Err(conflict(
+                "Git checkout conversion does not preserve the committed contents of this file.",
+            ));
+        }
+        if let Some(digest) = asset_digest(&path)
+            && digest != format!("{:x}", Sha256::digest(fs::read(&prepared).await?))
+        {
+            return Err(conflict(
+                "The committed drawing asset does not match its stored digest.",
+            ));
+        }
+        let entry = destination
+            .strip_prefix(&self.root)
+            .map_err(|_| unsupported_path())?;
+        fs::rename(scratch.path().join(entry), &destination).await?;
+        Ok(())
+    }
+
+    async fn restore_attributes(&self, path: &str) -> Result<(), Error> {
+        // Checkout prefers indexed attributes; check both views, including
+        // worktree attributes Git can fall back to when an index entry is absent.
+        for options in [&[][..], &["--cached"][..]] {
+            let attributes = self
+                .local(
+                    ["check-attr", "-z"]
+                        .into_iter()
+                        .chain(options.iter().copied())
+                        .chain(["filter", "working-tree-encoding", "--", path]),
+                    "Could not check the file's Git attributes.",
+                )
+                .await?;
+            let mut attributes = nul_bytes(&attributes)?;
+            for name in [b"filter".as_slice(), b"working-tree-encoding"] {
+                if attributes.next() != Some(path.as_bytes()) || attributes.next() != Some(name) {
+                    return Err(output_error());
+                }
+                if !matches!(attributes.next(), Some(b"unspecified" | b"unset")) {
+                    return Err(conflict(
+                        "A Git filter or encoding applies to this file. Restore it in a maintenance session.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_untracked(&self, input: DeleteUntracked) -> Result<(), Error> {
+        let DeleteUntracked {
+            path,
+            head,
+            revision,
+        } = input;
+        check_path(&path)?;
+        if path
+            .split('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(DRAWING_ASSETS_DIR))
+        {
+            return Err(conflict("Managed drawing assets cannot be deleted here."));
+        }
+        let state = self.status().await?;
+        state.ready()?;
+        if state.head != head {
+            return Err(stale(
+                "HEAD changed since review. Refresh and review the path again.",
+            ));
+        }
+        let mut matching = state
+            .changes
+            .iter()
+            .filter(|change| change.path.as_deref() == Some(path.as_str()));
+        let change = matching
+            .next()
+            .ok_or_else(|| stale("That path is no longer untracked. Refresh Git status."))?;
+        // A staged deletion and its untracked replacement can share a path.
+        if !change.regular || change.index != '?' || matching.next().is_some() {
+            return Err(conflict(
+                "Only untracked regular files can be deleted here.",
+            ));
+        }
+        let (file, metadata) = self.inspect_path(&path).await?;
+        let metadata = metadata
+            .as_ref()
+            .ok_or_else(|| stale("That path is no longer untracked. Refresh Git status."))?;
+        if self.review(&path, change, Some(metadata)).await?.revision != revision {
+            return Err(stale(
+                "The file changed since review. Refresh and review it again.",
+            ));
+        }
+        fs::remove_file(file).await?;
+        Ok(())
     }
 
     async fn drawing_assets(
@@ -1114,17 +1449,29 @@ impl Repo {
     }
 
     async fn verify_unchanged_drawing(&self, path: &str, head: &str) -> Result<(), Error> {
+        let entry = self.committed_file(path, head).await?.ok_or_else(|| {
+            conflict("Git is not tracking this drawing. Check whether it is ignored.")
+        })?;
+        if self.hash_file(path).await? != entry.oid {
+            return Err(conflict(
+                "The drawing differs from its committed contents. Review it in the Git panel before publishing.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn committed_file(&self, path: &str, head: &str) -> Result<Option<StagedFile>, Error> {
         let entries = self
             .local(
                 ["ls-tree", "-z", head, "--", path],
-                "Could not inspect the drawing in Git.",
+                "Could not inspect the committed file.",
             )
             .await?;
         let records = nul_records(entries)?;
-        let [entry] = records.as_slice() else {
-            return Err(conflict(
-                "Git is not tracking this drawing. Check whether it is ignored.",
-            ));
+        let entry = match records.as_slice() {
+            [] => return Ok(None),
+            [entry] => entry,
+            _ => return Err(unsupported_path()),
         };
         let (metadata, filename) = entry.split_once('\t').ok_or_else(output_error)?;
         let Some(oid) = metadata
@@ -1134,12 +1481,10 @@ impl Repo {
         else {
             return Err(unsupported_path());
         };
-        if self.hash_file(path).await? != oid {
-            return Err(conflict(
-                "The drawing differs from its committed contents. Review it in the Git panel before publishing.",
-            ));
-        }
-        Ok(())
+        Ok(Some(StagedFile {
+            oid: oid.to_owned(),
+            executable: metadata.starts_with("100755 "),
+        }))
     }
 
     async fn staged(&self) -> Result<BTreeMap<String, Option<StagedFile>>, Error> {
@@ -1209,24 +1554,75 @@ impl Repo {
         Ok(())
     }
 
-    async fn pull(&self) -> Result<(), Error> {
+    async fn sync_tips(
+        &self,
+        direction: SyncDirection,
+        guard: Option<&SyncTips>,
+    ) -> Result<(SyncTips, Upstream), Error> {
         let state = self.status().await?;
         state.ready()?;
-        let head = state.head.as_deref().ok_or_else(|| {
-            conflict("Pull requires existing history. Clone the configured remote to start from its history.")
-        })?;
-        self.verify_index_flags().await?;
+        let head = state
+            .head
+            .clone()
+            .ok_or_else(|| conflict(direction.missing_history()))?;
+        if matches!(direction, SyncDirection::Pull) {
+            self.verify_index_flags().await?;
+        }
         let upstream = state.require_upstream()?;
         self.fetch(&upstream).await?;
         let target = self
             .upstream_head(&upstream)
             .await?
             .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
-        let next = self.combine(head, &target, "Pull vault changes").await?;
-        if next == head {
+        let tips = SyncTips {
+            head,
+            upstream: target,
+        };
+        if let Some(guard) = guard
+            && (self.head().await?.as_ref() != Some(&guard.head) || &tips != guard)
+        {
+            return Err(stale(
+                "Local or upstream history changed since preview. Preview the sync again.",
+            ));
+        }
+        Ok((tips, upstream))
+    }
+
+    async fn sync_preview(&self, direction: SyncDirection) -> Result<SyncPreview, Error> {
+        let (tips, _) = self.sync_tips(direction, None).await?;
+        let (receiver, sender) = match direction {
+            SyncDirection::Pull => (&tips.head, &tips.upstream),
+            SyncDirection::Push => (&tips.upstream, &tips.head),
+        };
+        let overlaps = match self.sync_plan(receiver, sender).await? {
+            SyncPlan::Existing(next) => {
+                if matches!(direction, SyncDirection::Pull) && next != tips.head {
+                    self.tree(&tips.head).await?;
+                    self.tree(&next).await?;
+                }
+                Vec::new()
+            }
+            SyncPlan::Merge { overlaps, .. } => overlaps,
+        };
+        if overlaps.len() > MAX_SYNC_OVERLAPS {
+            return Err(Error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Too many paths overlap to preview this sync. Inspect the branches in a maintenance session."
+                    .into(),
+            ));
+        }
+        Ok(SyncPreview { tips, overlaps })
+    }
+
+    async fn pull(&self, guard: Option<&SyncTips>) -> Result<(), Error> {
+        let (tips, _) = self.sync_tips(SyncDirection::Pull, guard).await?;
+        let next = self
+            .combine(&tips.head, &tips.upstream, "Pull vault changes")
+            .await?;
+        if next == tips.head {
             return Ok(());
         }
-        self.tree(head).await?;
+        self.tree(&tips.head).await?;
         self.tree(&next).await?;
         self.local(
             ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", &next],
@@ -1257,16 +1653,11 @@ impl Repo {
         Ok(files)
     }
 
-    // Both branch tips become parents. Compare whole files to the shared
-    // snapshot; never let a text merge combine two versions of a drawing.
-    async fn combine(
-        &self,
-        receiver: &str,
-        sender: &str,
-        message: &'static str,
-    ) -> Result<String, Error> {
+    // Compare whole entries to the shared snapshot; never let a text merge
+    // combine two versions of a drawing.
+    async fn sync_plan(&self, receiver: &str, sender: &str) -> Result<SyncPlan, Error> {
         if receiver == sender {
-            return Ok(receiver.to_owned());
+            return Ok(SyncPlan::Existing(receiver.to_owned()));
         }
         let bases = self
             .local(
@@ -1285,24 +1676,41 @@ impl Repo {
             return Err(output_error());
         }
         if base == receiver || base == sender {
-            return Ok(if base == receiver { sender } else { receiver }.to_owned());
+            let next = if base == receiver { sender } else { receiver };
+            return Ok(SyncPlan::Existing(next.to_owned()));
         }
 
         let base = self.tree(base).await?;
         let incoming = self.tree(sender).await?;
         let mut merged = self.tree(receiver).await?;
-        for path in base.keys() {
-            if !incoming.contains_key(path) {
-                merged.remove(path);
+        let mut overlaps = Vec::new();
+        for (path, entry) in &base {
+            if incoming.contains_key(path) {
+                continue;
+            }
+            if let Some(previous) = merged.remove(path)
+                && &previous != entry
+            {
+                overlaps.push(SyncOverlap {
+                    path: path.clone(),
+                    deleted: true,
+                });
             }
         }
         for (path, entry) in incoming {
-            if base.get(&path) != Some(&entry) {
+            let original = base.get(&path);
+            if original != Some(&entry) {
+                let previous = merged.get(&path);
+                if previous != original && previous != Some(&entry) {
+                    overlaps.push(SyncOverlap {
+                        path: path.clone(),
+                        deleted: false,
+                    });
+                }
                 merged.insert(path, entry);
             }
         }
-        let mut entries = Vec::new();
-        for (path, entry) in &merged {
+        for path in merged.keys() {
             if path
                 .match_indices('/')
                 .any(|(i, _)| merged.contains_key(&path[..i]))
@@ -1311,10 +1719,31 @@ impl Repo {
                     "One branch uses a path as a file and the other as a folder. Rename one before syncing.",
                 ));
             }
+        }
+        overlaps.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(SyncPlan::Merge {
+            files: merged,
+            overlaps,
+        })
+    }
+
+    async fn combine(
+        &self,
+        receiver: &str,
+        sender: &str,
+        message: &'static str,
+    ) -> Result<String, Error> {
+        let files = match self.sync_plan(receiver, sender).await? {
+            SyncPlan::Existing(next) => return Ok(next),
+            SyncPlan::Merge { files, .. } => files,
+        };
+        let mut entries = Vec::new();
+        for (path, entry) in files {
             entries.extend_from_slice(format!("{entry}\t{path}\0").as_bytes());
         }
 
-        // Build the merged snapshot without touching the live index or files.
+        // Both branch tips become parents. Build the merged snapshot without
+        // touching the live index or files.
         let scratch = tempfile::tempdir()?;
         let input = scratch.path().join("entries");
         fs::write(&input, entries).await?;
@@ -1362,20 +1791,11 @@ impl Repo {
         )
     }
 
-    async fn push(&self) -> Result<(), Error> {
-        let state = self.status().await?;
-        state.ready()?;
-        let head = state
-            .head
-            .as_deref()
-            .ok_or_else(|| conflict("Create an initial commit before pushing."))?;
-        let upstream = state.require_upstream()?;
-        self.fetch(&upstream).await?;
-        let target = self
-            .upstream_head(&upstream)
-            .await?
-            .ok_or_else(|| conflict("The configured upstream branch is unavailable."))?;
-        let next = self.combine(&target, head, "Push vault changes").await?;
+    async fn push(&self, guard: Option<&SyncTips>) -> Result<(), Error> {
+        let (tips, upstream) = self.sync_tips(SyncDirection::Push, guard).await?;
+        let next = self
+            .combine(&tips.upstream, &tips.head, "Push vault changes")
+            .await?;
         self.push_ref(&next, &upstream).await
     }
 

@@ -1,5 +1,6 @@
-import { ChevronRight, Folder, FolderOpen } from "lucide-react";
+import { ChevronRight, Folder, FolderOpen, Trash2, Undo2 } from "lucide-react";
 import { basename, displayName, FileIcon } from "./explorer/files";
+import { worktreeActions, type WorktreeAction } from "./gitApi";
 
 export type Change = {
   path: string | null;
@@ -13,8 +14,18 @@ type PathChange = Change & { path: string };
 type TreeProps = {
   changes: readonly Change[];
   busy: boolean;
-  getRowState: (change: PathChange) => { checked: boolean; selectionDisabled: boolean };
+  getRowState: (change: PathChange) => {
+    checked: boolean;
+    selectionDisabled: boolean;
+    action?: WorktreeAction;
+    confirmDiscard: boolean;
+    discardError?: string;
+  };
   onSelect: (path: string, checked: boolean) => void;
+  onReview: (path: string) => void;
+  onDiscard: (path: string) => void;
+  onConfirmDiscard: (path: string) => void;
+  onCancelDiscard: () => void;
 };
 
 type Branch = {
@@ -82,17 +93,53 @@ export function GitChangesTree({ changes, ...controls }: TreeProps) {
       ))}
       {files.sort((a, b) => sortName.compare(basename(a.path), basename(b.path))).map(change => {
         const { path } = change;
-        const { checked, selectionDisabled } = controls.getRowState(change);
+        const { checked, selectionDisabled, action, confirmDiscard, discardError } = controls.getRowState(change);
         const label = changeLabel(change);
+        const controlsCopy = action ? worktreeActions[action] : undefined;
+        const ActionIcon = action === "delete" ? Trash2 : Undo2;
+        const confirmationId = `pkm-git-discard-${encodeURIComponent(path)}`;
+        function focusFileAction(button: HTMLButtonElement) {
+          button.closest("li")?.querySelector<HTMLButtonElement>(
+            action ? ".pkm-git-discard" : ".pkm-git-review-file"
+          )?.focus();
+        }
         return (
           <li key={`file:${path}`}>
-            <label className="pkm-git-file-row" title={path}>
+            <div className="pkm-git-file-row">
               <input type="checkbox" aria-label={`Include ${path}`} checked={checked}
                 disabled={controls.busy || selectionDisabled}
                 onChange={event => controls.onSelect(path, event.currentTarget.checked)} />
-              <FileIcon path={path} />
-              <span>{displayName(path)}<small>{label}</small></span>
-            </label>
+              <button type="button" className="pkm-git-review-file" title={path}
+                aria-label={`Review ${path}, ${label}`}
+                disabled={controls.busy} onClick={() => controls.onReview(path)}>
+                <FileIcon path={path} />
+                <span>{displayName(path)}<small>{label}</small></span>
+              </button>
+              {controlsCopy && <button type="button" className="pkm-git-discard" title={controlsCopy.label}
+                aria-label={`${controlsCopy.label}${action === "discard" ? " to" : ""} ${path}`} aria-expanded={confirmDiscard}
+                aria-controls={confirmDiscard ? confirmationId : undefined} aria-disabled={controls.busy}
+                onClick={() => { if (!controls.busy) controls.onDiscard(path); }}>
+                <ActionIcon size={16} aria-hidden />
+              </button>}
+            </div>
+            {confirmDiscard && controlsCopy && <div id={confirmationId} className="pkm-git-discard-confirm">
+              <p role="status">{controlsCopy.question}</p>
+              <div className="pkm-git-discard-actions">
+                <button type="button" aria-label={`Cancel ${controlsCopy.confirm.toLowerCase()} ${path}`}
+                  onClick={event => {
+                    focusFileAction(event.currentTarget);
+                    controls.onCancelDiscard();
+                  }}>Cancel</button>
+                <button type="button" className="pkm-git-discard-confirm-action"
+                  aria-label={`Confirm ${controlsCopy.confirm} ${path}`}
+                  disabled={controls.busy}
+                  onClick={event => {
+                    focusFileAction(event.currentTarget);
+                    controls.onConfirmDiscard(path);
+                  }}>{controlsCopy.confirm}</button>
+              </div>
+            </div>}
+            {discardError && <p role="alert" className="pkm-git-error">{path}: {discardError}</p>}
           </li>
         );
       })}

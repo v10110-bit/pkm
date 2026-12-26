@@ -153,7 +153,7 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   const gitReview = page.getByRole("region",{name:"Git review"});
   const actions = gitReview.getByRole("group",{name:"Git actions"});
   await expect(actions.getByRole("button",{name:"Pull"})).toBeDisabled();
-  await expect(actions.getByRole("button",{name:"Push"})).toBeDisabled();
+  await expect(actions.getByRole("button",{name:"Push",exact:true})).toBeDisabled();
   await expect(gitReview.getByText("main",{exact:true})).toHaveCount(0);
   await expect(gitReview.getByRole("button",{name:/^(Fetch|Refresh)$/})).toHaveCount(0);
   const commit = actions.getByRole("button",{name:"Commit",exact:true});
@@ -168,14 +168,13 @@ test("owner, nested notes, conflict recovery, separate diagram and restart",asyn
   await folder.press("Enter");
   await expect(include).toBeEnabled();
   await row.click();
-  await expect(include).toBeChecked();
-  await include.uncheck();
+  const diff = page.getByRole("region",{name:/Diff for/});
+  await expect(diff).toContainText("Changed elsewhere");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button",{name:"Close Diff: IT/Network/HTTP.md",exact:true}).click();
+  await expect(diff).toBeHidden();
   await expect(include).not.toBeChecked();
   await include.check();
-  await row.click();
-  await expect(include).not.toBeChecked();
-  await row.click();
-  await expect(gitReview.getByRole("region",{name:/^Diff for/})).toHaveCount(0);
   await expect(page.getByLabel("Include Copy.md")).not.toBeChecked();
   await page.getByLabel("Commit message").fill("Test selective commit");
   await commit.click();
@@ -536,8 +535,9 @@ test("small touch viewport supports search, editing, item actions, Git and drawi
     const actions = page.getByRole("group",{name:"Git actions"});
     await expect(actions.getByRole("button",{name:"Commit",exact:true})).toBeVisible();
     const changedFiles = page.getByRole("list",{name:"Changed files"});
-    await changedFiles.getByTitle("Inbox/Phone note.md",{exact:true}).tap();
-    await expect(changedFiles.getByRole("checkbox",{name:"Include Inbox/Phone note.md"})).toBeChecked();
+    const inboxSelection = changedFiles.getByRole("checkbox",{name:"Include Inbox/Phone note.md"});
+    await inboxSelection.tap();
+    await expect(inboxSelection).toBeChecked();
     await page.getByRole("button",{name:"Files",exact:true}).tap();
     await create(page,"Sketch","Excalidraw");
     await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
@@ -615,6 +615,187 @@ test("dropping OS files onto a nested folder imports editable documents without 
   await expect(page.locator(".drawing-canvas canvas").first()).toBeVisible();
 });
 
+test("Git diff reviews a tracked change and restores only that file", async ({page}) => {
+  const file = join(root,"Existing.md");
+  execFileSync("git",["-C",root,"add","Existing.md"]);
+  execFileSync("git",["-C",root,"commit","-qm","Initial"]);
+  writeFileSync(file,"# Edited on disk\n");
+  writeFileSync(join(root,"Keep.md"),"# Leave this untracked\n");
+  await start({noAuth:true});
+  await page.goto(origin);
+  await page.getByRole("treeitem",{name:/Existing/}).click();
+  const editor = page.locator(".cm-content");
+  await expect(editor).toContainText("Edited on disk");
+  await page.route("**/api/file?*",route=>route.request().method()==="PUT"?route.abort():route.continue());
+  await editor.click();
+  await page.keyboard.insertText("Unsaved draft");
+  await page.keyboard.press("Control+s");
+  await expect(page.locator(".vault-status")).toHaveText("Save failed");
+  await page.getByRole("button",{name:"Git",exact:true}).click();
+  const changes = page.getByRole("list",{name:"Changed files"});
+  const row = changes.getByTitle("Existing.md",{exact:true});
+  await row.click();
+  const review = page.getByRole("region",{name:"Diff for Existing.md"});
+  await expect(review).toContainText("# Existing");
+  await expect(review).toContainText("# Edited on disk");
+  const restore = review.getByRole("button",{name:"Discard Changes",exact:true});
+  const confirmation = review.getByRole("group",{name:"Confirm file change"});
+  const diffTab = page.locator(".vault-strip").getByTitle("Diff: Existing.md",{exact:true});
+  await expect(diffTab).toHaveAttribute("aria-current","page");
+  await expect(review.getByRole("button",{name:"Reload Diff"})).toHaveCount(0);
+  await restore.click();
+  await expect(review.getByRole("alert")).toContainText("unsaved edits");
+  await expect(confirmation).toHaveCount(0);
+  expect(readFileSync(file,"utf8")).toBe("# Edited on disk\n");
+  await page.locator(".vault-strip").getByTitle("Existing.md",{exact:true}).click();
+  await expect(editor).toContainText("Unsaved draft");
+  page.once("dialog", dialog=>dialog.accept());
+  await page.getByRole("button",{name:"Discard and reload",exact:true}).click();
+  await expect(editor).not.toContainText("Unsaved draft");
+  await row.click();
+  await expect(diffTab).toHaveCount(1);
+  await expect(diffTab).toHaveAttribute("aria-current","page");
+  await restore.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await confirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+  expect(readFileSync(file,"utf8")).toBe("# Edited on disk\n");
+  await restore.click();
+  await confirmation.getByRole("button",{name:"Discard",exact:true}).click();
+  await expect.poll(()=>readFileSync(file,"utf8")).toBe("# Existing\n");
+  await expect(review.getByText("No Git changes remain for this file.")).toBeVisible();
+  await page.getByRole("button",{name:"Close Diff: Existing.md",exact:true}).click();
+  await expect(editor).toContainText("Existing");
+  await expect(row).toHaveCount(0);
+  expect(readFileSync(join(root,"Keep.md"),"utf8")).toBe("# Leave this untracked\n");
+  expect(execFileSync("git",["-C",root,"diff","--cached","--name-only"],{encoding:"utf8"})).toBe("");
+});
+
+test("the Git row shortcut is visible on touch and restores inline", async ({browser}) => {
+  const file = join(root,"Retrospective.md");
+  writeFileSync(file,"# Retrospective\n");
+  execFileSync("git",["-C",root,"add","Retrospective.md"]);
+  execFileSync("git",["-C",root,"commit","-qm","Initial"]);
+  rmSync(file);
+  await start({noAuth:true});
+  const phone = await browser.newContext({viewport:{width:390,height:720},hasTouch:true,isMobile:true});
+  try {
+    const page = await phone.newPage();
+    await page.goto(origin);
+    await page.getByTitle("Open sidebar",{exact:true}).tap();
+    await page.getByRole("button",{name:"Git",exact:true}).tap();
+    const restore = page.getByRole("button",{name:"Restore File Retrospective.md",exact:true});
+    await expect(restore).toBeVisible();
+    await expect(restore).toHaveCSS("opacity","1");
+    await restore.tap();
+    const confirm = page.getByRole("button",{name:"Confirm Restore Retrospective.md",exact:true});
+    await expect(confirm).toBeVisible();
+    expect(existsSync(file)).toBe(false);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await confirm.tap();
+    await expect.poll(()=>existsSync(file)).toBe(true);
+    expect(readFileSync(file,"utf8")).toBe("# Retrospective\n");
+    await expect(page.getByTitle("Retrospective.md",{exact:true})).toHaveCount(0);
+  } finally {
+    await phone.close();
+  }
+});
+
+test("Git deletes single untracked files inline without changing the index", async ({page}) => {
+  const fromDiff = join(root,"Diff example.md");
+  const fromRow = join(root,"Row example.md");
+  writeFileSync(fromDiff,"# Diff example\n");
+  writeFileSync(fromRow,"# Row example\n");
+  await start({noAuth:true});
+  await page.goto(origin);
+  const fileTitle = (path:string) => page.locator(".vault-strip").getByTitle(path,{exact:true});
+  await page.getByRole("treeitem",{name:/Diff example/}).click();
+  await expect(fileTitle("Diff example.md")).toBeVisible();
+  await page.getByRole("button",{name:"Git",exact:true}).click();
+  const rows = page.getByRole("list",{name:"Changed files"});
+  await rows.getByRole("checkbox",{name:"Include Diff example.md",exact:true}).check();
+  await rows.getByTitle("Diff example.md",{exact:true}).click();
+  const review = page.getByRole("region",{name:"Diff for Diff example.md"});
+  const action = review.getByRole("button",{name:"Delete File",exact:true});
+  const confirmation = review.getByRole("group",{name:"Confirm file change"});
+  await action.click();
+  await expect(confirmation).toContainText("Git cannot restore it.");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await confirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+  expect(existsSync(fromDiff)).toBe(true);
+  await action.click();
+  await confirmation.getByRole("button",{name:"Delete",exact:true}).click();
+  await expect(review).toContainText("Untracked file deleted.");
+  await expect(fileTitle("Diff example.md")).toHaveCount(0);
+  await expect(fileTitle("Diff: Diff example.md")).toBeVisible();
+  await expect(rows.getByRole("checkbox",{name:"Include Diff example.md",exact:true})).toHaveCount(0);
+  expect(existsSync(fromDiff)).toBe(false);
+  expect(existsSync(fromRow)).toBe(true);
+
+  await rows.getByTitle("Row example.md",{exact:true}).hover();
+  await rows.getByRole("button",{name:"Delete File Row example.md",exact:true}).click();
+  const confirmRow = rows.getByRole("button",{name:"Confirm Delete Row example.md",exact:true});
+  await expect(confirmRow).toBeVisible();
+  expect(existsSync(fromRow)).toBe(true);
+  await confirmRow.click();
+  await expect(rows.getByTitle("Row example.md",{exact:true})).toHaveCount(0);
+  expect(existsSync(fromRow)).toBe(false);
+  expect(existsSync(join(root,"Existing.md"))).toBe(true);
+  expect(execFileSync("git",["-C",root,"ls-files"],{encoding:"utf8"})).toBe("");
+});
+
+test("Git Commit & Push commits once, previews overlaps, and retries only push", async ({page}) => {
+  const git = (...args:string[])=>execFileSync("git",["-C",root,...args],{encoding:"utf8"}).trim();
+  git("add","Existing.md");
+  git("commit","-qm","Initial");
+  const initial = git("rev-parse","HEAD");
+  git("remote","add","origin","git@github.com:fixture/vault.git");
+  git("config","branch.main.remote","origin");
+  git("config","branch.main.merge","refs/heads/main");
+  writeFileSync(join(root,"Existing.md"),"# Local edit\n");
+  writeFileSync(join(root,"New.md"),"# New note\n");
+  await start({noAuth:true});
+  let previews = 0;
+  let pushes = 0;
+  const upstream = "f".repeat(40);
+  await page.route("**/api/git/sync-preview",async route=>{
+    expect(route.request().postDataJSON()).toEqual({direction:"push"});
+    expect(git("rev-parse","HEAD")).not.toBe(initial);
+    await route.fulfill({json:{
+      head:git("rev-parse","HEAD"),upstream,
+      overlaps:++previews === 1 ? [{path:"Existing.md",deleted:false}] : [],
+    }});
+  });
+  await page.route(/\/api\/git\/push\?/,async route=>{
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("head")).toBe(git("rev-parse","HEAD"));
+    expect(query.get("upstream")).toBe(upstream);
+    if (++pushes === 1) await route.fulfill({status:409,json:{error:"Simulated push failure"}});
+    else await route.fulfill({json:{}});
+  });
+  await page.goto(origin);
+  await page.getByRole("button",{name:"Git",exact:true}).click();
+  await expect(page.getByLabel("Commit message")).toHaveValue("Update vault");
+  await page.getByRole("button",{name:"Select All",exact:true}).click();
+  await expect(page.getByRole("checkbox",{name:"Include Existing.md"})).toBeChecked();
+  await expect(page.getByRole("checkbox",{name:"Include New.md"})).toBeChecked();
+  const commitAndPush = page.getByRole("button",{name:"Commit & Push",exact:true});
+  await expect(commitAndPush).toBeEnabled();
+  await commitAndPush.click();
+  const review = page.getByRole("dialog");
+  await expect(review).toContainText("Existing.md");
+  expect(pushes).toBe(0);
+  await review.getByRole("button",{name:"Confirm Push",exact:true}).click();
+  const retry = page.getByRole("button",{name:"Retry Push",exact:true});
+  await expect(retry).toBeVisible();
+  const committed = git("rev-parse","HEAD");
+  expect(committed).not.toBe(initial);
+  expect(git("log","-1","--format=%s")).toBe("Update vault");
+  expect(git("diff","--name-only",initial,committed)).toBe("Existing.md\nNew.md");
+  await retry.click();
+  await expect.poll(()=>pushes).toBe(2);
+  expect(git("rev-parse","HEAD")).toBe(committed);
+});
+
 test("Git Pull is enabled with tracked edits and keeps unsaved browser drafts", async ({page}) => {
   const file = join(root,"Existing.md");
   execFileSync("git",["-C",root,"add","Existing.md"]);
@@ -624,7 +805,13 @@ test("Git Pull is enabled with tracked edits and keeps unsaved browser drafts", 
   execFileSync("git",["-C",root,"config","branch.main.merge","refs/heads/main"]);
   writeFileSync(file,"Saved local edit");
   await start({noAuth:true});
-  await page.route("**/api/git/pull",async route => {
+  const tip = execFileSync("git",["-C",root,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
+  await page.route("**/api/git/sync-preview",async route => {
+    expect(route.request().postDataJSON()).toEqual({direction:"pull"});
+    await route.fulfill({json:{head:tip,upstream:tip,overlaps:[]}});
+  });
+  await page.route(/\/api\/git\/pull\?/,async route => {
+    expect(new URL(route.request().url()).searchParams.get("head")).toBe(tip);
     writeFileSync(file,"Remote version");
     await route.fulfill({json:{}});
   });

@@ -26,6 +26,7 @@ button:disabled { cursor: default }
 .vault-main,.vault-side,.vault-empty { display:flex; flex-direction:column; min-height:0; min-width:0 }
 .vault-main { flex:1; overflow:hidden }
 .vault-side { position:relative; flex:none; background:var(--panel); border-right:1px solid var(--border); font-size:13px }
+.vault-side[hidden] { display:none }
 .vault-resize { position:absolute; inset:0 -3px 0 auto; width:6px; cursor:col-resize; touch-action:none; z-index:2 }
 .vault-resize:hover { background:var(--accent); opacity:.4 }
 .vault-brand,.vault-switch,.vault-tabs,.vault-strip,.vault-tab,.vault-line,.vault-error {

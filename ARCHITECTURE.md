@@ -98,7 +98,7 @@ static directory.
 | Setup/auth | GET status; in owner mode, POST begin/confirm setup, login/challenge, logout, credential changes; list and revoke sessions |
 | Workspace | GET directory children, file bytes + strong revision, conditional refresh; POST typed create, upload, move, delete; PUT existing bytes with `If-Match` |
 | Discovery | GET bounded file matches, plain-text context and backlink candidates; resolve links relative to source inside root |
-| Git | GET local status and bounded diff; POST commit selection, fetch, pull, push, or publish the current drawing |
+| Git | GET local status and bounded diff; POST commit selection, restore one reviewed file, delete one reviewed untracked file, fetch, preview sync, pull, push, or publish the current drawing |
 
 Use stable error codes and safe messages with request IDs. Distinguish
 unauthenticated, missing, collision/busy (409), stale (412), too large (413),
@@ -241,6 +241,12 @@ flowchart LR
    verify the exact staged set and the snapshot taken at selection, then commit. Include
   both sides of renames. On failure expose staged state and allow explicit
   review/retry; never reset unrelated work.
+- Restore a single tracked file only from a reviewed HEAD and unchanged
+  worktree revision. Do not remove untracked files or change the index. The
+  Git panel does not discard unsaved editor buffers.
+- Delete one reviewed untracked regular file only if HEAD and its review
+  revision still match. Leave the index, ignored files and managed drawing
+  assets alone.
 - Fetch updates remote knowledge only. Pull and Push use the common ancestor
   to identify changes by exact path. Preserve receiver-only changes and take
   the sender's complete file (or deletion) when both sides changed it. Use a
@@ -249,6 +255,9 @@ flowchart LR
   overwrite drafts or files in the way. Push sends the result without force
   or changes to the local checkout. Neither runs during an unfinished Git
   operation. Unsaved browser drafts are retained independently.
+- The Git tab previews overlaps using freshly fetched branch tips and presents
+  the sender's outcome for each affected path. A reviewed sync rechecks both
+  tips before applying; if either moved, ask for a new preview.
 - Dedicated drawing publish uses the saved drawing revision and holds the
   same workspace lock across fetch, selective commit and push. It must not
   send unrelated local commits or force-push. Pull uses the regular
