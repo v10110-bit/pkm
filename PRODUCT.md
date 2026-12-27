@@ -41,7 +41,9 @@ import/export feature or dependency on its storage or credentials.
 - Write GitHub-flavored Markdown with syntax highlighting, formatting shortcuts,
   tables, fenced code, tasks, headings, outline, relative links, wiki links,
   backlinks, images and embedded diagrams. Offer Write, Split (synchronized
-  scrolling) and Preview. Edit `.mmd` and `.mermaid` sources with preview.
+  scrolling) and Preview. Allow native keyboard suggestions in Markdown and
+  show a red selection highlight in both themes. Edit `.mmd` and `.mermaid`
+  sources with preview without enabling prose typing assistance in Mermaid.
 - Edit native `.excalidraw` scenes embedded, fullscreen with explicit exit, or
   in an independent bookmarkable window with just canvas, tools, identity and
   save state. The independent window can publish the current drawing and

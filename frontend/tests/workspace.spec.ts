@@ -72,6 +72,62 @@ async function expectAlignedDividers(page: Page) {
   expect(sidebarTabs).toBe(documentToolbar);
 }
 
+test("Markdown enables prose input and red selections without changing Mermaid", async ({page}) => {
+  writeFileSync(join(root,"Flow.mmd"),"flowchart LR\nA --> B\n");
+  await start({noAuth:true});
+  await page.addInitScript(()=>localStorage.setItem("vault:dark","false"));
+  await page.goto(origin);
+  const tree = page.getByRole("tree",{name:"Workspace files"});
+  await tree.getByTitle("Existing.md",{exact:true}).click();
+  const markdown = page.getByRole("textbox",{name:"Markdown source"});
+  await expect(markdown).toHaveAttribute("inputmode","text");
+  await expect(markdown).toHaveAttribute("spellcheck","true");
+  await expect(markdown).toHaveAttribute("autocorrect","on");
+  await expect(markdown).toHaveAttribute("writingsuggestions","true");
+  const highlight = page.locator(".cm-selectionBackground").first();
+  await markdown.press("Home");
+  await markdown.press("Shift+ArrowRight");
+  await expect.poll(()=>page.evaluate(()=>getSelection()?.toString())).toBe("#");
+  await expect(highlight).toHaveCSS("background-color","rgb(245, 161, 170)");
+  await expect(page.locator(".cm-activeLine")).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
+  await page.getByTitle("Toggle theme",{exact:true}).click();
+  await expect(highlight).toHaveCSS("background-color","rgb(115, 43, 58)");
+  await markdown.press("Home");
+  await markdown.press("Shift+ArrowRight");
+  await expect(highlight).toHaveCSS("background-color","rgb(115, 43, 58)");
+  await expect(page.locator(".cm-activeLine")).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
+
+  await tree.getByTitle("Flow.mmd",{exact:true}).click();
+  const mermaid = page.getByRole("textbox",{name:"Mermaid source"});
+  await expect(mermaid).toHaveAttribute("spellcheck","false");
+  await expect(mermaid).toHaveAttribute("autocorrect","off");
+  await expect(mermaid).toHaveAttribute("writingsuggestions","false");
+  await mermaid.press("Control+a");
+  await expect(highlight).not.toHaveCSS("background-color","rgb(115, 43, 58)");
+});
+
+test("the iPhone selection path uses the red native Markdown highlight", async ({page}) => {
+  await start({noAuth:true});
+  await page.addInitScript(()=>{
+    // Exercise the iOS drawing path in Chromium without claiming to emulate the native keyboard.
+    Object.defineProperty(navigator,"vendor",{value:"Apple Computer, Inc."});
+    Object.defineProperty(navigator,"userAgent",{value:"Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"});
+    localStorage.setItem("vault:dark","false");
+  });
+  await page.goto(origin);
+  await page.getByRole("treeitem",{name:/Existing/}).click();
+  const markdown = page.getByRole("textbox",{name:"Markdown source"});
+  await markdown.press("Shift+ArrowRight");
+  await expect.poll(()=>page.evaluate(()=>getSelection()?.toString())).toBe("#");
+  const nativeHighlight = ()=>markdown.locator(".cm-line").first().evaluate(
+    line=>getComputedStyle(line.querySelector("span") ?? line,"::selection").backgroundColor,
+  );
+  await expect(page.locator(".cm-selectionBackground")).toHaveCount(0);
+  await expect.poll(nativeHighlight).toBe("rgb(245, 161, 170)");
+  await page.getByTitle("Toggle theme",{exact:true}).click();
+  await expect.poll(nativeHighlight).toBe("rgb(115, 43, 58)");
+});
+
 test("owner, nested notes, conflict recovery, separate diagram and restart",async ({page,context})=>{
   test.setTimeout(90000);
   await start({initial:true});

@@ -1,4 +1,4 @@
-import { Annotation, Compartment, EditorSelection, EditorState, Text, Transaction, type Extension } from '@codemirror/state';
+import { Annotation, Compartment, EditorSelection, EditorState, Prec, Text, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
@@ -22,6 +22,15 @@ const editorStyle = EditorView.theme({
   '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--muted)', borderColor: 'var(--border)' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--hover)' },
 });
+const proseSelection = Prec.high(EditorView.theme({
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': {
+    backgroundColor: 'var(--markdown-selection)',
+  },
+  // The selection layer is drawn behind the text, including the active line.
+  '&:has(.cm-selectionBackground) .cm-activeLine': { backgroundColor: 'transparent' },
+  // On iOS the primary selection is native rather than a drawn rectangle.
+  '.cm-line::selection, .cm-line ::selection': { backgroundColor: 'var(--markdown-selection)' },
+}));
 
 function separator(value: string) {
   return value.includes('\r\n') && !/(^|[^\r])\n/.test(value) ? '\r\n' : '\n';
@@ -74,10 +83,19 @@ export function makeEditor(parent: HTMLElement, value: string, dark: boolean, di
       doc: value,
       extensions: [
         editorStyle, basicSetup, EditorView.lineWrapping,
-        EditorView.contentAttributes.of({ 'aria-label': diagram ? 'Mermaid source' : 'Markdown source', spellcheck: 'false' }),
+        EditorView.contentAttributes.of(diagram ? {
+          'aria-label': 'Mermaid source',
+        } : {
+          'aria-label': 'Markdown source',
+          inputmode: 'text',
+          spellcheck: 'true',
+          autocorrect: 'on',
+          writingsuggestions: 'true',
+        }),
         theme.of(dark ? oneDark : lightTheme),
         lineSeparator.of(EditorState.lineSeparator.of(separator(value))),
         diagram ? [] : [
+          proseSelection,
           markdown({ base: markdownLanguage, codeLanguages: languages }),
           keymap.of([
             { key: 'Mod-b', run: bold, preventDefault: true },
