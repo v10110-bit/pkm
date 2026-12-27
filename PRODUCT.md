@@ -42,8 +42,8 @@ import/export feature or dependency on its storage or credentials.
   tables, fenced code, tasks, headings, outline, relative links, wiki links,
   backlinks, images and embedded diagrams. Offer Write, Split (synchronized
   scrolling) and Preview. Allow native keyboard suggestions in Markdown and
-  show a red selection highlight in both themes. Edit `.mmd` and `.mermaid`
-  sources with preview without enabling prose typing assistance in Mermaid.
+  use red for the caret, active line, and selection in both themes. Edit
+  `.mmd` and `.mermaid` sources with preview and without prose typing assistance.
 - Edit native `.excalidraw` scenes embedded, fullscreen with explicit exit, or
   in an independent bookmarkable window with just canvas, tools, identity and
   save state. The independent window can publish the current drawing and

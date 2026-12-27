@@ -72,7 +72,7 @@ async function expectAlignedDividers(page: Page) {
   expect(sidebarTabs).toBe(documentToolbar);
 }
 
-test("Markdown enables prose input and red selections without changing Mermaid", async ({page}) => {
+test("Markdown enables prose input and red editing highlights without changing Mermaid", async ({page}) => {
   writeFileSync(join(root,"Flow.mmd"),"flowchart LR\nA --> B\n");
   await start({noAuth:true});
   await page.addInitScript(()=>localStorage.setItem("vault:dark","false"));
@@ -85,7 +85,12 @@ test("Markdown enables prose input and red selections without changing Mermaid",
   await expect(markdown).toHaveAttribute("autocorrect","on");
   await expect(markdown).toHaveAttribute("writingsuggestions","true");
   const highlight = page.locator(".cm-selectionBackground").first();
+  const caret = page.locator(".cm-cursor-primary").first();
+  const activeLine = page.locator(".cm-activeLine");
   await markdown.press("Home");
+  await expect(caret).toHaveCSS("border-left-color","rgb(185, 28, 55)");
+  await expect(activeLine).toHaveCSS("background-color","rgb(252, 232, 235)");
+  await expect(page.locator(".cm-lineNumbers .cm-activeLineGutter")).toHaveCSS("background-color","rgb(252, 232, 235)");
   await markdown.press("Shift+ArrowRight");
   await expect.poll(()=>page.evaluate(()=>getSelection()?.toString())).toBe("#");
   await expect(highlight).toHaveCSS("background-color","rgb(245, 161, 170)");
@@ -93,6 +98,8 @@ test("Markdown enables prose input and red selections without changing Mermaid",
   await page.getByTitle("Toggle theme",{exact:true}).click();
   await expect(highlight).toHaveCSS("background-color","rgb(115, 43, 58)");
   await markdown.press("Home");
+  await expect(caret).toHaveCSS("border-left-color","rgb(255, 130, 145)");
+  await expect(activeLine).toHaveCSS("background-color","rgb(57, 35, 48)");
   await markdown.press("Shift+ArrowRight");
   await expect(highlight).toHaveCSS("background-color","rgb(115, 43, 58)");
   await expect(page.locator(".cm-activeLine")).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
@@ -102,6 +109,9 @@ test("Markdown enables prose input and red selections without changing Mermaid",
   await expect(mermaid).toHaveAttribute("spellcheck","false");
   await expect(mermaid).toHaveAttribute("autocorrect","off");
   await expect(mermaid).toHaveAttribute("writingsuggestions","false");
+  await mermaid.press("Home");
+  await expect(caret).not.toHaveCSS("border-left-color","rgb(255, 130, 145)");
+  await expect(activeLine).not.toHaveCSS("background-color","rgb(57, 35, 48)");
   await mermaid.press("Control+a");
   await expect(highlight).not.toHaveCSS("background-color","rgb(115, 43, 58)");
 });

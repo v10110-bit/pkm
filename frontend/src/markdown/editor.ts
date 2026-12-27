@@ -22,7 +22,9 @@ const editorStyle = EditorView.theme({
   '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--muted)', borderColor: 'var(--border)' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--hover)' },
 });
-const proseSelection = Prec.high(EditorView.theme({
+const proseStyle = Prec.high(EditorView.theme({
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--markdown-caret)' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--markdown-active-line)' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': {
     backgroundColor: 'var(--markdown-selection)',
   },
@@ -95,7 +97,7 @@ export function makeEditor(parent: HTMLElement, value: string, dark: boolean, di
         theme.of(dark ? oneDark : lightTheme),
         lineSeparator.of(EditorState.lineSeparator.of(separator(value))),
         diagram ? [] : [
-          proseSelection,
+          proseStyle,
           markdown({ base: markdownLanguage, codeLanguages: languages }),
           keymap.of([
             { key: 'Mod-b', run: bold, preventDefault: true },
